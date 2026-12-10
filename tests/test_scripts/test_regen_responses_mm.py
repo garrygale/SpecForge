@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from openai import OpenAI
+
 from scripts import regen_responses_mm
 from scripts.regen_responses_mm import (
     _has_complete_responses,
@@ -15,6 +17,7 @@ from scripts.regen_responses_mm import (
     _to_openai_messages,
     regenerate_one,
 )
+from tests.test_scripts import test_regen_responses as _text_regen
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -94,12 +97,14 @@ class TestRegenResponsesMm(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}/v1"
+        cls.client = OpenAI(base_url=cls.url, api_key="not-needed", timeout=30.0)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.client.close()
 
     def setUp(self):
         _Handler.requests = []
@@ -113,7 +118,7 @@ class TestRegenResponsesMm(unittest.TestCase):
 
     def _regenerate(self, sample, **overrides):
         kwargs = dict(
-            vllm_url=self.url,
+            client=self.client,
             model="default",
             temperature=0.7,
             max_tokens=64,
@@ -123,11 +128,10 @@ class TestRegenResponsesMm(unittest.TestCase):
             reasoning_effort="medium",
             max_reasoning_tokens=None,
             feed_reasoning=False,
-            timeout=30.0,
             image_root=str(self.base),
         )
         kwargs.update(overrides)
-        return regenerate_one(sample, **kwargs)
+        return regenerate_one(kwargs.pop("client"), sample, **kwargs)
 
     def test_data_uri_and_marker(self):
         uri = _image_data_uri("img.jpg", str(self.base))
@@ -315,6 +319,101 @@ class TestRegenResponsesMm(unittest.TestCase):
         self.assertEqual(["img.jpg"], by_id["trunc"]["images"])
         self.assertEqual("resp0", by_id["long"]["conversations"][1]["content"])
         self.assertEqual("resp0", by_id["fresh"]["conversations"][1]["content"])
+
+    def test_main_resume_keeps_images(self):
+        input_path = self.base / "in.jsonl"
+        output_dir = self.base / "out"
+        rows = [
+            {
+                "id": "todo",
+                "images": ["img.jpg"],
+                "conversations": [
+                    {"role": "user", "content": "describe"},
+                    {"role": "assistant", "content": ""},
+                ],
+            },
+            {
+                "id": "done",
+                "images": [],
+                "conversations": [
+                    {"role": "user", "content": "u"},
+                    {"role": "assistant", "content": ""},
+                ],
+            },
+        ]
+        input_path.write_text(
+            "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+        )
+        # "done" completed first, so it is the only row on disk so far
+        output_dir.mkdir()
+        (output_dir / "in_regen.jsonl").write_text(
+            json.dumps(
+                {
+                    "id": "done",
+                    "images": [],
+                    "status": "success",
+                    "conversations": [
+                        {"role": "user", "content": "u"},
+                        {"role": "assistant", "content": "old answer"},
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with patch(
+            "sys.argv",
+            [
+                "regen_responses_mm.py",
+                "--input",
+                str(input_path),
+                "--image-dir",
+                str(self.base),
+                "--vllm-url",
+                self.url,
+                "--output-dir",
+                str(output_dir),
+                "--num-workers",
+                "2",
+                "--resume",
+            ],
+        ):
+            regen_responses_mm.main()
+
+        def last_user_text(body):
+            content = next(
+                m for m in reversed(body["messages"]) if m["role"] == "user"
+            )["content"]
+            return content if isinstance(content, str) else content[-1]["text"]
+
+        # only the pending sample is sent, with its image; "done" is not redone
+        self.assertEqual(["Hello", "describe"], [last_user_text(b) for b in _Handler.requests])
+        self.assertEqual(1, len(_image_parts(_Handler.requests[1])))
+        out_rows = [
+            json.loads(line)
+            for line in (output_dir / "in_regen.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(["done", "todo"], [r["id"] for r in out_rows])
+        self.assertEqual("old answer", out_rows[0]["conversations"][1]["content"])
+        self.assertEqual(["img.jpg"], out_rows[1]["images"])
+        self.assertEqual("resp0", out_rows[1]["conversations"][1]["content"])
+
+
+# The resume logic is shared with scripts/regen_responses.py, so its test
+# cases run here too against the multimodal module (text-only samples; the
+# image-grounded case is TestRegenResponsesMm.test_main_resume_keeps_images).
+# The module is imported, not the classes: an imported TestCase would be
+# collected a second time.
+class TestDoneIdsMm(_text_regen.TestDoneIds):
+    MODULE = regen_responses_mm
+
+
+class TestResumeMm(_text_regen.TestResume):
+    MODULE = regen_responses_mm
+
+
+class TestSharedClientMm(_text_regen.TestSharedClient):
+    MODULE = regen_responses_mm
 
 
 if __name__ == "__main__":

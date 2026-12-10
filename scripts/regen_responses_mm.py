@@ -19,7 +19,11 @@ saved when the server returns it (``--enable-reasoning``); responses cut off
 by ``max_tokens`` are kept with a ``"truncated"`` flag; ``--retry-over-tokens``
 reads its state from the input file so a previous run's output can be fed back
 as ``--input`` to redo only at-risk samples (image paths ride along unchanged,
-no re-touching of the arrow source).
+no re-touching of the arrow source); ``--resume`` skips by ``id`` -- samples
+already in the output or error file -- never by line count, because results
+land in completion order (every sample needs a unique, non-empty string
+``id``; a torn last line is dropped, unparsable lines, missing or duplicate
+ids abort the resume).
 
 Usage::
 
@@ -55,9 +59,10 @@ import base64
 import json
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
 from openai import OpenAI
@@ -216,7 +221,7 @@ def parse_args():
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip samples already present in output + error files",
+        help="Skip samples whose id is already in the output or error file",
     )
     parser.add_argument(
         "--num-samples",
@@ -258,8 +263,8 @@ def _strip_image_marker(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def regenerate_one(
+    client: OpenAI,
     sample: Dict[str, Any],
-    vllm_url: str,
     model: str,
     temperature: float,
     max_tokens: int,
@@ -269,7 +274,6 @@ def regenerate_one(
     reasoning_effort: str,
     max_reasoning_tokens: Optional[int],
     feed_reasoning: bool,
-    timeout: float,
     image_root: str,
 ) -> Dict[str, Any]:
     """Regenerate all assistant responses in a single sample.
@@ -303,10 +307,6 @@ def regenerate_one(
         sample["status"] = "error"
         sample["error"] = f"Cannot read image: {exc}"
         return sample
-
-    # Create a client per sample to avoid cross-thread issues.
-    # Matches the pattern in scripts/regenerate_train_data.py.
-    client = OpenAI(base_url=vllm_url, api_key="not-needed", timeout=timeout)
 
     regenerated: List[Dict[str, Any]] = []
     for msg in messages:
@@ -543,22 +543,38 @@ def main():
         total = len(samples)
         print(f"  Limited to first {total} samples (--num-samples)")
 
-    # --- Resume: skip already-processed samples ---
-    skip_lines = 0
+    # --- Resume: skip samples already in the output / error files ---
     if args.resume:
-        skip_lines += _count_lines(output_path)
-        skip_lines += _count_lines(error_path)
-        if skip_lines > 0:
-            print(f"Resume: skipping {skip_lines} already-processed samples")
-            if skip_lines >= total:
-                print("All samples already processed. Nothing to do.")
-                return
-            samples = samples[skip_lines:]
-            total = len(samples)
+        done = _done_ids(output_path) | _done_ids(error_path)
+        ids = [sample.get("id") for sample in samples]
+        if any(not isinstance(i, str) or not i.strip() for i in ids):
+            raise ValueError("--resume needs a non-empty string 'id' on every sample")
+        if len(set(ids)) != len(ids):
+            counts = Counter(ids)
+            dup = [i for i, c in counts.items() if c > 1]
+            raise ValueError(
+                f"--resume needs unique ids; duplicated ids (first of "
+                f"{len(dup)}): {dup[0]!r} appears {counts[dup[0]]} times"
+            )
+        stale = len(done.difference(ids))
+        if stale:
+            print(
+                f"  WARNING: {stale} ids in the output/error files are not "
+                "in this input"
+            )
+        samples = [s for s, i in zip(samples, ids) if i not in done]
+        print(f"Resume: skipping {len(done) - stale} already-processed samples")
+        total = len(samples)
+        if total == 0:
+            print("All samples already processed. Nothing to do.")
+            return
 
     # --- Test connectivity ---
     print(f"Testing connection to vLLM at {args.vllm_url} ...")
-    test_client = OpenAI(base_url=args.vllm_url, api_key="not-needed", timeout=args.timeout)
+    # One thread-safe client for the whole run. A client per sample left a
+    # pooled connection open per sample that only the cyclic GC ever released,
+    # which ran long runs out of file descriptors.
+    client = OpenAI(base_url=args.vllm_url, api_key="not-needed", timeout=args.timeout)
     try:
         test_extra_body = {"top_k": args.top_k}
         if args.enable_reasoning:
@@ -566,7 +582,7 @@ def main():
             if args.max_reasoning_tokens is not None:
                 test_extra_body["thinking_token_budget"] = args.max_reasoning_tokens
 
-        test_resp = test_client.chat.completions.create(
+        test_resp = client.chat.completions.create(
             model=args.model,
             messages=[{"role": "user", "content": "Hello"}],
             max_tokens=1,
@@ -674,8 +690,9 @@ def main():
     start_time = time.time()
 
     with (
-        open(output_path, "a" if args.resume and skip_lines > 0 else "w", encoding="utf-8") as output_fh,
-        open(error_path, "a" if args.resume and skip_lines > 0 else "w", encoding="utf-8") as error_fh,
+        client,  # closed when the run ends
+        open(output_path, "a" if args.resume else "w", encoding="utf-8") as output_fh,
+        open(error_path, "a" if args.resume else "w", encoding="utf-8") as error_fh,
         ThreadPoolExecutor(max_workers=args.num_workers) as executor,
     ):
         # Kept samples (responses already in the input) are written first so
@@ -695,8 +712,8 @@ def main():
         futures = {
             executor.submit(
                 regenerate_one,
+                client,
                 sample,
-                args.vllm_url,
                 args.model,
                 args.temperature,
                 args.max_tokens,
@@ -706,7 +723,6 @@ def main():
                 args.reasoning_effort,
                 args.max_reasoning_tokens,
                 args.feed_reasoning,
-                args.timeout,
                 args.image_dir,
             ): i
             for i, sample in enumerate(samples)
@@ -762,15 +778,41 @@ def main():
         )
 
 
-def _count_lines(path: str) -> int:
-    """Return the number of lines in *path*, or 0 if the file doesn't exist."""
+def _done_ids(path: str) -> Set[str]:
+    """Ids of the samples already written to *path*.
+
+    A run killed mid-write can leave a torn last line; it is trimmed so the
+    next result is not appended to it.  Anything else that does not parse or
+    carries no string ``id`` is an error: resuming past it would lose samples.
+    """
+    done: Set[str] = set()
     if not os.path.exists(path):
-        return 0
-    count = 0
-    with open(path, "r", encoding="utf-8") as fh:
-        for _ in fh:
-            count += 1
-    return count
+        return done
+    end, last = 0, b""
+    with open(path, "rb") as fh:
+        for line_no, raw in enumerate(fh, 1):
+            if not raw.strip():
+                end += len(raw)
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                if raw.endswith(b"\n"):
+                    raise ValueError(f"{path}:{line_no}: invalid JSON") from None
+                print(f"  {path}: dropping torn last line")
+                break
+            rid = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(rid, str) or not rid.strip():
+                raise ValueError(f"{path}:{line_no}: id must be a non-empty string")
+            done.add(rid)
+            end, last = end + len(raw), raw
+    if end != os.path.getsize(path):
+        with open(path, "r+b") as fh:
+            fh.truncate(end)
+    elif last and not last.endswith(b"\n"):
+        with open(path, "ab") as fh:
+            fh.write(b"\n")
+    return done
 
 
 if __name__ == "__main__":
