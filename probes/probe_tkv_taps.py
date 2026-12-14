@@ -34,6 +34,14 @@ A target quantized by msModelSlim (a quant_model_description.json) is loaded
 as quantized.  Its K/V projections then run the engines' matmul, and on the
 NPU each is first checked against its fp64 replay.
 
+The prompt is text from the target's own tokenizer (a built-in paragraph,
+--prompt or --prompt-file), cut to --prompt-tokens; --random-prompt sends
+random token ids instead.  "own input under noise" is the HF copy's own
+instability on that prompt: the cosine between its taps and the same taps
+after its embedding output is perturbed by 0.1% and 1% of its rms.  A server
+tap that sits no nearer than that is not evidence of anything; read the
+server's column against it.
+
 Without a server, the same analysis runs on the HF copy alone: the target's own
 layer input has to pass and the same taps one layer early have to fail.
   python probes/probe_tkv_taps.py --selftest --target-model-path ... \\
@@ -54,6 +62,17 @@ PROBE = "tkv-tap-probe"
 # one implementation measured up to 3% (K) on Qwen3.5-0.8B; a one-layer error
 # landed 9-48% away, so a capture also has to sit nearer than half of that.
 TOLERANCE = 0.10
+# Noise on the embedding output, as a fraction of its rms.
+NOISE = (0.001, 0.01)
+PROMPT = (
+    "The train left the station at six in the morning. Outside the window, "
+    "fields gave way to hills, and a thin mist hung over the river. She opened "
+    "the letter again and read it twice. Nothing in it had changed, yet it "
+    "seemed to say something new each time. By noon the carriage was half "
+    "empty, and the conductor had stopped checking tickets. She folded the "
+    "letter, put it back in her coat, and watched the hills roll past until "
+    "she fell asleep."
+)
 
 
 def _parse_args(argv=None) -> argparse.Namespace:
@@ -72,6 +91,14 @@ def _parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--prompt-tokens", type=int, default=64)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--random-prompt", action="store_true", help="random token ids, no text"
+    )
+    parser.add_argument("--prompt", help="prompt text instead of the built-in one")
+    parser.add_argument("--prompt-file", help="read the prompt text from here")
+    parser.add_argument(
+        "--tokenizer", help="where the tokenizer lives (default: the target path)"
+    )
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument(
         "--selftest",
@@ -94,6 +121,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
         parser.error(
             "--load-taps analyses a saved capture: drop --server-url and --selftest"
         )
+    if args.prompt and args.prompt_file:
+        parser.error("--prompt and --prompt-file say the same thing twice")
     return args
 
 
@@ -199,6 +228,30 @@ def _gap(mine, theirs):
     return (mine - theirs).abs().amax(dim=widest) / scale
 
 
+def _noisy(target, tokens, taps):
+    """The taps once the embedding output carries noise: one ``[n, L, H]`` per level."""
+    import torch
+
+    generator = torch.Generator().manual_seed(1)
+    states = []
+    for level in NOISE:
+
+        def perturb(module, args, output):
+            noise = torch.randn(output.shape, generator=generator).to(output)
+            rms = output.float().pow(2).mean().sqrt().to(output)
+            return output + level * rms * noise
+
+        handle = target.stack.embed_tokens.register_forward_hook(perturb)
+        try:
+            target.reset()
+            with torch.no_grad():
+                out = target.run(tokens, 0)
+            states.append(target.states(out, taps, slice(None))[0].float().cpu())
+        finally:
+            handle.remove()
+    return states
+
+
 def analyze(name, captured, captured_ids, tokens, target, draft):
     """Rebuild K/V from ``captured`` taps and score them against the target's cache."""
     import torch
@@ -243,9 +296,19 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
     difference = (mine - theirs).abs().amax(dim=1)
     difference = difference / theirs.abs().amax(dim=1).clamp_min(1e-6)
     cosine = torch.nn.functional.cosine_similarity(mine, theirs, dim=1)
-    print("  tap  kv layer | captured tap vs the layer's own input")
-    print("        | K vs cache: capture, target | V likewise | one-layer error")
-    ok = True
+    # The noise runs replace the target's cache; ``cache`` above is the clean one.
+    noise = torch.stack(
+        [
+            torch.nn.functional.cosine_similarity(theirs, flat(state), dim=1)
+            for state in _noisy(target, tokens, taps)
+        ]
+    )
+    print(
+        "  tap  kv layer | server tap vs own input: rel diff, cosine"
+        f" | own input under {NOISE[0]:.1%}, {NOISE[1]:.0%} noise: cosine"
+    )
+    print("        | K vs cache: server, own | V likewise | one-layer error")
+    ok, own, server, lowest = True, 0.0, 0.0, 1.0
     for index, (tap, layer) in enumerate(zip(taps, layers)):
         pairs = {
             (side, name): _gap(built[name][index], cached[index]).item()
@@ -257,28 +320,58 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
             for name in range(2)
         )
         ok = ok and good
+        own = max(own, pairs[(1, 0)], pairs[(1, 1)])
+        server = max(server, pairs[(0, 0)], pairs[(0, 1)])
+        lowest = min(lowest, cosine[index].item())
         print(
             f"  {tap:>3}  {layer:>8}"
-            f" | rel diff {difference[index]:.4f}, cosine {cosine[index]:.6f}"
+            f" | {difference[index]:.4f}, {cosine[index]:.6f}"
+            f" | {noise[0, index]:.4f}, {noise[1, index]:.4f}"
             f" | {pairs[(0, 0)]:.4f}, {pairs[(1, 0)]:.4f}"
             f" | {pairs[(0, 1)]:.4f}, {pairs[(1, 1)]:.4f}"
             f" | {margins[index]:.4f}{'' if good else '   <-- over tolerance'}"
         )
     print(
-        "PROBE OK"
-        if ok
-        else f"PROBE FAILED: a capture sits more than {TOLERANCE:.0%} from the cache, "
-        "or not clearly nearer than a one-layer error"
+        f"K/V rebuilt from the HF copy's own taps: at most {own:.4f} from its "
+        f"cache; from the server's taps: at most {server:.4f}"
     )
+    if ok:
+        print("PROBE OK")
+    elif own > TOLERANCE:
+        print(f"PROBE FAILED: the rebuild itself sits {own:.4f} from the cache")
+    else:
+        print(
+            "PROBE FAILED: the server's taps differ from the HF copy's own "
+            f"layer inputs (cosine {lowest:.4f} at worst)"
+        )
     return ok
 
 
-def _tokens(vocab_size, count, seed):
+def _prompt(args, vocab_size):
+    """The prompt's token ids, and a line saying what they are."""
     import torch
 
-    return torch.randint(
-        4, int(vocab_size), (count,), generator=torch.Generator().manual_seed(seed)
-    ).tolist()
+    if args.random_prompt:
+        ids = torch.randint(
+            4,
+            int(vocab_size),
+            (args.prompt_tokens,),
+            generator=torch.Generator().manual_seed(args.seed),
+        ).tolist()
+        return ids, f"{len(ids)} random token ids (seed {args.seed})"
+    text = PROMPT
+    if args.prompt_file:
+        with open(args.prompt_file, encoding="utf-8") as handle:
+            text = handle.read()
+    if args.prompt:
+        text = args.prompt
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.tokenizer or args.target_model_path
+    )
+    ids = tokenizer(text, add_special_tokens=False)["input_ids"][: args.prompt_tokens]
+    return ids, f"{len(ids)} tokens of text, starting {text[:72]!r}"
 
 
 def _save(args) -> int:
@@ -290,7 +383,8 @@ def _save(args) -> int:
     if not (getattr(config, "dflash_config", None) or {}).get("tkv", False):
         print(f"{args.draft_model_config} is not a tkv draft")
         return 2
-    tokens = _tokens(config.vocab_size, args.prompt_tokens, args.seed)
+    tokens, note = _prompt(args, config.vocab_size)
+    print(f"prompt: {note}")
     captured, captured_ids = _capture(
         args.server_url,
         args.target_model_path,
@@ -319,7 +413,7 @@ def _save(args) -> int:
             f"{'   <-- the same taps as another layer' if same else ''}"
         )
         ok = ok and not same
-    saved = {"tokens": tokens, "taps": captured, "ids": captured_ids}
+    saved = {"tokens": tokens, "taps": captured, "ids": captured_ids, "prompt": note}
     torch.save(saved, args.save_taps)
     print(
         f"CAPTURE SAVED to {args.save_taps}: stop the server, analyse with --load-taps"
@@ -329,7 +423,7 @@ def _save(args) -> int:
     return 0 if ok else 1
 
 
-def _selftest(tokens, target, draft) -> int:
+def _selftest(tokens, note, target, draft) -> int:
     """The analysis on the HF copy alone.
 
     Its own layer input has to pass and the same taps one layer early have to
@@ -340,8 +434,7 @@ def _selftest(tokens, target, draft) -> int:
     right = target.states(out, taps, slice(None))[0].float().cpu()
     early = target.states(out, [tap - 1 for tap in taps], slice(None))[0].float().cpu()
     print(
-        f"selftest on the HF copy alone, {len(tokens)} tokens; "
-        f"tolerance {TOLERANCE:.0%}"
+        f"selftest on the HF copy alone, {note}; tolerance {TOLERANCE:.0%}"
     )
     passed = analyze(
         "the layer's own input (must pass)", right, taps, tokens, target, draft
@@ -409,18 +502,16 @@ def main(argv=None) -> int:
         f"HF copy of the target over {devices}; K/V projections {projections}; "
         f"draft taps {list(draft.target_layer_ids)}"
     )
+    tokens, note = _prompt(args, draft.config.vocab_size)
     if args.selftest:
-        return _selftest(
-            _tokens(draft.config.vocab_size, args.prompt_tokens, args.seed),
-            target,
-            draft,
-        )
+        return _selftest(tokens, note, target, draft)
     if args.load_taps:
         saved = torch.load(args.load_taps, weights_only=True)
         tokens, captured, captured_ids = saved["tokens"], saved["taps"], saved["ids"]
+        print(f"prompt: {saved.get('prompt', f'{len(tokens)} tokens')}")
         name = f"capture from {args.load_taps}"
     else:
-        tokens = _tokens(draft.config.vocab_size, args.prompt_tokens, args.seed)
+        print(f"prompt: {note}")
         captured, captured_ids = _capture(
             args.server_url,
             args.target_model_path,
