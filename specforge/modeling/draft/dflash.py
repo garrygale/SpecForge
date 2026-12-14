@@ -682,6 +682,137 @@ def _rope_config(config: Qwen3Config, attention_mode: str) -> Qwen3Config:
     return rope_config
 
 
+def resolve_tkv_config(config: Qwen3Config) -> Optional[dict]:
+    """Validate the tkv fields (draft attends to the target's own KV); None when off.
+
+    ``target_layer_ids[i]`` must be the post-layer state feeding the
+    full-attention layer ``kv_layer_ids[i]``: that state reproduces the
+    layer's cached K/V exactly. The head layout and the rotation are pinned
+    to the target's because its keys arrive already normed and rotated.
+    """
+
+    method_config = _dflash_method_config(config)
+    knorm_init = _require_bool_config(
+        method_config.get("tkv_knorm_init", False), "dflash_config.tkv_knorm_init"
+    )
+    if not method_config.get("tkv", False):
+        if knorm_init:
+            raise ValueError("dflash_config.tkv_knorm_init requires tkv=true")
+        return None
+    _require_bool_config(method_config["tkv"], "dflash_config.tkv")
+
+    if resolve_dflash_attention_mode(config) == "mla":
+        raise ValueError(
+            "tkv attends to the target's cached GQA K/V and does not support "
+            "attention_mode='mla'"
+        )
+    clashes = [
+        name
+        for name in (
+            "fusion_mode",
+            "heterogeneous_kv",
+            "target_tap_norm",
+            "hca",
+            "conv_kernel_size",
+        )
+        if method_config.get(name)
+    ]
+    if resolve_vha_config(config) is not None:
+        clashes.append("vha")
+    if int(method_config.get("attn_sink", 0) or 0):
+        clashes.append("attn_sink")
+    if clashes:
+        raise ValueError(
+            "tkv builds its context K/V from frozen target projections and "
+            f"cannot be combined with {sorted(clashes)}"
+        )
+    if config.attention_bias:
+        raise ValueError(
+            "tkv requires attention_bias=false: the target's K/V projections "
+            "carry no bias"
+        )
+
+    kv_layer_ids = method_config.get("kv_layer_ids")
+    target_layer_ids = method_config.get("target_layer_ids")
+    num_layers = int(config.num_hidden_layers)
+    if (
+        not isinstance(kv_layer_ids, (list, tuple))
+        or len(kv_layer_ids) != num_layers
+        or any(
+            isinstance(layer, bool) or not isinstance(layer, int)
+            for layer in kv_layer_ids
+        )
+    ):
+        raise ValueError(
+            "tkv requires dflash_config.kv_layer_ids with one integer target "
+            f"layer per draft layer, got {kv_layer_ids!r}"
+        )
+    kv_layer_ids = [int(layer) for layer in kv_layer_ids]
+    if kv_layer_ids[0] < 1 or any(
+        later <= earlier for earlier, later in zip(kv_layer_ids, kv_layer_ids[1:])
+    ):
+        raise ValueError(
+            "dflash_config.kv_layer_ids must be strictly increasing and >= 1, "
+            f"got {kv_layer_ids}"
+        )
+    bad_taps = (
+        not isinstance(target_layer_ids, (list, tuple))
+        or any(
+            isinstance(layer, bool) or not isinstance(layer, int)
+            for layer in target_layer_ids
+        )
+        or [layer + 1 for layer in target_layer_ids] != kv_layer_ids
+    )
+    if bad_taps:
+        raise ValueError(
+            "tkv pairs draft layer i with the full-attention layer "
+            "kv_layer_ids[i], so dflash_config.target_layer_ids[i] must be "
+            "kv_layer_ids[i] - 1 (the post-layer state feeding that layer); "
+            f"got target_layer_ids={target_layer_ids!r}, kv_layer_ids={kv_layer_ids}"
+        )
+
+    head_dim = getattr(config, "head_dim", None)
+    factor = getattr(config, "partial_rotary_factor", None)
+    rotary_dim = None
+    if (
+        isinstance(head_dim, int)
+        and isinstance(factor, (int, float))
+        and not isinstance(factor, bool)
+    ):
+        rotary_dim = int(head_dim * factor)
+    if rotary_dim is None or rotary_dim % 2 or not 2 <= rotary_dim <= head_dim:
+        raise ValueError(
+            "tkv rotates exactly like the target: config.head_dim times "
+            "config.partial_rotary_factor must give an even rotary width in "
+            f"[2, head_dim], got head_dim={head_dim!r} and "
+            f"partial_rotary_factor={factor!r}"
+        )
+    rope_theta = _draft_rope_theta(config)
+    if (
+        isinstance(rope_theta, bool)
+        or not isinstance(rope_theta, (int, float))
+        or rope_theta <= 0
+    ):
+        raise ValueError(
+            "tkv requires a positive rope_theta in config.rope_parameters, "
+            f"got {rope_theta!r}"
+        )
+    return {
+        "kv_layer_ids": tuple(kv_layer_ids),
+        "rotary_dim": rotary_dim,
+        "rope_theta": float(rope_theta),
+        "knorm_init": knorm_init,
+    }
+
+
+def _draft_rope_theta(config: Qwen3Config) -> Optional[float]:
+    """Current transformers fold ``rope_theta`` into ``rope_parameters``."""
+
+    rope = getattr(config, "rope_parameters", None)
+    theta = rope.get("rope_theta") if isinstance(rope, dict) else None
+    return theta if theta is not None else getattr(config, "rope_theta", None)
+
+
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
@@ -689,6 +820,38 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+class PartialRotaryEmbedding(nn.Module):
+    """cos/sin for the leading ``dim`` channels, as Qwen3.5 rotates its K."""
+
+    def __init__(self, dim: int, rope_theta: float):
+        super().__init__()
+        inv_freq = rope_theta ** (-torch.arange(0, dim, 2, dtype=torch.float) / dim)
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    @torch.no_grad()
+    def forward(self, x, position_ids):
+        freqs = (
+            position_ids[:, None, :].float() * self.inv_freq[None, :, None]
+        ).transpose(1, 2)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(x.dtype), emb.sin().to(x.dtype)
+
+
+def rotate_partial(x, cos, sin):
+    """NeoX rotation of the leading ``cos.shape[-1]`` channels; the rest pass."""
+
+    dim = cos.shape[-1]
+    rotated, passed = x[..., :dim], x[..., dim:]
+    rotated = (rotated * cos) + (rotate_half(rotated) * sin)
+    return torch.cat((rotated, passed), dim=-1)
+
+
+def apply_partial_rotary_pos_emb(q, k, cos, sin):
+    """Rotate ``q`` and ``k`` alike; all four align over the sequence axis."""
+
+    return rotate_partial(q, cos, sin), rotate_partial(k, cos, sin)
 
 
 def _rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
@@ -861,6 +1024,7 @@ class Qwen3DFlashAttentionBase(nn.Module):
         hidden_states: torch.Tensor,
         target_hidden: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         raise NotImplementedError
 
@@ -875,6 +1039,7 @@ class Qwen3DFlashAttentionBase(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         bsz, q_len = hidden_states.shape[:-1]
@@ -886,7 +1051,9 @@ class Qwen3DFlashAttentionBase(nn.Module):
                 "create_dflash_sdpa_mask(..., hca=...); mask-less generate "
                 "paths are unsupported for HCA drafts (v1)."
             )
-        q, k, v = self._compute_qkv(hidden_states, target_hidden, position_embeddings)
+        q, k, v = self._compute_qkv(
+            hidden_states, target_hidden, position_embeddings, context_kv
+        )
         if past_key_values is not None:
             # The DynamicCache must never hold sink rows: get_seq_length() and
             # crop() feed position arithmetic in the generate paths. Strip the
@@ -1059,7 +1226,12 @@ class Qwen3DFlashAttention(Qwen3DFlashAttentionBase):
         hidden_states: torch.Tensor,
         target_hidden: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if context_kv is not None:
+            return self._qkv_with_target_cache(
+                hidden_states, position_embeddings, context_kv
+            )
         bsz, q_len = hidden_states.shape[:-1]
         ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states)
@@ -1117,6 +1289,29 @@ class Qwen3DFlashAttention(Qwen3DFlashAttentionBase):
                     [entry_v.expand(-1, v.shape[1], -1, -1), v], dim=2
                 )
         return q, k, v
+
+    def _qkv_with_target_cache(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        context_kv: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """tkv: the context K/V are the target's, already normed and rotated."""
+
+        bsz, q_len = hidden_states.shape[:-1]
+        cos, sin = (
+            table[..., -q_len:, :].unsqueeze(1) for table in position_embeddings
+        )
+        q = self.q_norm(self.q_proj(hidden_states).view(bsz, q_len, -1, self.head_dim))
+        k = self.k_norm(self.k_proj(hidden_states).view(bsz, q_len, -1, self.head_dim))
+        v = self.v_proj(hidden_states).view(bsz, q_len, -1, self.head_dim)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k = apply_partial_rotary_pos_emb(q, k, cos, sin)
+        return (
+            q,
+            torch.cat([context_kv[0], k], dim=2),
+            torch.cat([context_kv[1], v], dim=2),
+        )
 
     def _pre_output_mix(self, attn_output: torch.Tensor) -> torch.Tensor:
         if self.vha is None:
@@ -1237,7 +1432,10 @@ class Qwen3DFlashMLAAttention(Qwen3DFlashAttentionBase):
         hidden_states: torch.Tensor,
         target_hidden: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if context_kv is not None:
+            raise ValueError("tkv does not support attention_mode='mla'")
         bsz, q_len = hidden_states.shape[:2]
         query = self._project_q(hidden_states).view(
             bsz,
@@ -1495,6 +1693,9 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         if getattr(config, "_attn_implementation", None) is None:
             config._attn_implementation = "sdpa"
         self.attention_mode = validate_dflash_attention_config(config)
+        self.tkv_config = resolve_tkv_config(config)
+        self.tkv = self.tkv_config is not None
+        self.kv_layer_ids = self.tkv_config["kv_layer_ids"] if self.tkv else None
         kernels = dflash_kernels or DEFAULT_DFLASH_KERNELS
         dflash_config = getattr(config, "dflash_config", {}) or {}
         block_size = getattr(config, "block_size", None)
@@ -1564,9 +1765,16 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             else self.target_hidden_size,
             config.rms_norm_eps,
         )
-        self.rotary_emb = Qwen3RotaryEmbedding(
-            _rope_config(config, self.attention_mode)
-        )
+        if self.tkv:
+            # The target rotates only the leading channels of its keys; the
+            # draft has to rotate its queries and block keys the same way.
+            self.rotary_emb = PartialRotaryEmbedding(
+                self.tkv_config["rotary_dim"], self.tkv_config["rope_theta"]
+            )
+        else:
+            self.rotary_emb = Qwen3RotaryEmbedding(
+                _rope_config(config, self.attention_mode)
+            )
         self._flare = dflash_config.get("fusion_mode") == "flare"
         if self._flare and isinstance(self.target_layer_ids[0], list):
             raise ValueError(
@@ -1642,6 +1850,14 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 )
             self.fc = None
             self.hidden_norm = None
+        elif self.tkv:
+            # The taps only feed the frozen target projections that rebuild the
+            # context K/V, so there is no learned fusion to build here.
+            self.num_target_layers = len(self.target_layer_ids)
+            self.fc = None
+            self.fcs = None
+            self.hidden_norm = None
+            self.hidden_norms = None
         else:
             self.fc = nn.Linear(
                 len(self.target_layer_ids) * self.target_hidden_size,
@@ -1845,7 +2061,6 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         """One Domino decode step matching vLLM's anchor-as-first draft path."""
         text_target = _target_text_model(target)
         target_embed = _target_embed_tokens(target)
-        target_lm_head = _target_lm_head(target)
         block_output_ids = output_ids[:, start : start + block_size].clone()
         noise_embedding = target_embed(block_output_ids)
         anchor_positions = torch.full(
@@ -1868,22 +2083,72 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         )
         past_key_values_draft.crop(start)
 
-        k_draft = block_size
+        verify_ids = self.propose_block(
+            full_hidden,
+            block_output_ids[:, 0],
+            target=target,
+            output_ids=output_ids,
+            start=start,
+            temperature=temperature,
+        )
+
+        verify_position_ids = position_ids[:, start : start + block_size + 1]
+        output = text_target(
+            verify_ids,
+            position_ids=verify_position_ids,
+            past_key_values=past_key_values_target,
+            use_cache=True,
+            output_hidden_states=True,
+        )
+        posterior = sample(output.logits, temperature)
+        acceptance_length = (
+            (verify_ids[:, 1:] == posterior[:, :-1])
+            .long()
+            .cumprod(dim=1)
+            .sum(dim=1)[0]
+            .item()
+        )
+        return output, posterior, acceptance_length, verify_ids, block_size
+
+    def propose_block(
+        self,
+        full_hidden: torch.Tensor,
+        anchor_id: torch.Tensor,
+        *,
+        target: nn.Module,
+        output_ids: torch.Tensor,
+        start: int,
+        temperature: float,
+        return_logits: bool = False,
+    ):
+        """Tokens of one verify block: the anchor followed by ``block_size`` drafts.
+
+        The stateless half of ``_domino_generate_step``: the block's hidden
+        states are corrected one position at a time, each draft conditioned on
+        the tokens proposed before it. With ``return_logits`` the raw logits
+        behind every draft come second, for rejection sampling at T>0.
+        """
+
+        target_embed = _target_embed_tokens(target)
+        target_lm_head = _target_lm_head(target)
+        k_draft = self.block_size
         prefix_len = int(getattr(self, "pure_draft_prefix_len", 0))
         base_logits = target_lm_head(self.head_hidden(full_hidden))
+        step_logits = []
 
         verify_ids = torch.full(
             (1, k_draft + 1),
             self.mask_token_id,
             dtype=torch.long,
-            device=_target_device(target),
+            device=full_hidden.device,
         )
-        verify_ids[:, 0] = block_output_ids[:, 0]
+        verify_ids[:, 0] = anchor_id
         if prefix_len > 0:
             verify_ids[:, 1 : 1 + prefix_len] = sample(
                 base_logits[:, :prefix_len],
                 temperature,
             )
+            step_logits.append(base_logits[:, :prefix_len])
         realized_prefix_ids = verify_ids[:, : 1 + prefix_len]
         seed_ids = realized_prefix_ids
         warmup_len = int(getattr(self, "correction_warmup_len", 0))
@@ -1908,27 +2173,13 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     logits_i = logits_i + target_lm_head(self.hidden_proj(concat))
             current_token_id = sample(logits_i, temperature)
             verify_ids[:, i + 1 : i + 2] = current_token_id
+            step_logits.append(logits_i)
             if i + 1 < k_draft:
                 new_embed = target_embed(current_token_id)
                 _, gru_hidden = self._run_inference_gru(new_embed, gru_hidden)
-
-        verify_position_ids = position_ids[:, start : start + k_draft + 1]
-        output = text_target(
-            verify_ids,
-            position_ids=verify_position_ids,
-            past_key_values=past_key_values_target,
-            use_cache=True,
-            output_hidden_states=True,
-        )
-        posterior = sample(output.logits, temperature)
-        acceptance_length = (
-            (verify_ids[:, 1:] == posterior[:, :-1])
-            .long()
-            .cumprod(dim=1)
-            .sum(dim=1)[0]
-            .item()
-        )
-        return output, posterior, acceptance_length, verify_ids, k_draft
+        if not return_logits:
+            return verify_ids
+        return verify_ids, step_logits
 
     def _sample_draft_tokens(
         self,
@@ -1978,8 +2229,13 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         target_hidden: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
+        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
+        if self.tkv and context_kv is None:
+            raise ValueError(
+                "tkv drafts need context_kv: the frozen target K/V for every layer"
+            )
         hidden_states = noise_embedding
         if self.input_proj is not None:
             hidden_states = self.input_proj(hidden_states)
@@ -2019,6 +2275,8 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 )
                 for i in range(len(self.layers))
             ]
+        elif self.tkv:
+            per_layer_targets = None
         else:
             target_hidden = self.hidden_norm(self.fc(target_hidden))
             per_layer_targets = None
@@ -2036,6 +2294,15 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 layer_target = per_layer_targets[layer_idx]
             else:
                 layer_target = target_hidden
+            layer_kwargs = kwargs
+            if self.tkv:
+                layer_kwargs = {
+                    **kwargs,
+                    "context_kv": (
+                        context_kv[0][layer_idx],
+                        context_kv[1][layer_idx],
+                    ),
+                }
             hidden_states = layer(
                 hidden_states=hidden_states,
                 target_hidden=layer_target,
@@ -2044,7 +2311,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 past_key_value=past_key_values,
                 use_cache=use_cache,
                 position_embeddings=position_embeddings,
-                **kwargs,
+                **layer_kwargs,
             )
         if self.out_proj_after_norm:
             return self.norm(hidden_states)
@@ -2068,6 +2335,11 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         temperature: float,
         return_acceptance_stats: bool = False,
     ):
+        if self.tkv:
+            raise NotImplementedError(
+                "tkv drafts read the target's KV cache; measure acceptance "
+                "with scripts/check_acceptance.py"
+            )
         self.eval()
         text_target = _target_text_model(target)
         target_embed = _target_embed_tokens(target)
