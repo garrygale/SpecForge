@@ -43,6 +43,7 @@ from specforge.modeling.draft.dflash import (
     _target_text_model,
     is_complete_block,
 )
+from specforge.modeling.target import modelslim
 from specforge.modeling.target.target_kv import TargetKV, check_tkv_target
 from specforge.training.model_utils import resolve_mask_token_id
 
@@ -227,14 +228,39 @@ def load_target(
     # The kernels are bound per construction, for every layer at once, so a
     # target with any non-CUDA layer has to run them all on the torch path.
     on_cuda = all(torch.device(device).type == "cuda" for device in devices)
+    description = modelslim.read_description(target_path)
     with contextlib.nullcontext() if on_cuda else torch_fallbacks(model_class):
-        model = model_class.from_pretrained(
-            target_path,
-            dtype=dtype,
-            attn_implementation=attention,
-            trust_remote_code=trust_remote_code,
-        )
+        if description is None:
+            model = model_class.from_pretrained(
+                target_path,
+                dtype=dtype,
+                attn_implementation=attention,
+                trust_remote_code=trust_remote_code,
+            )
+        else:
+            model = modelslim.load(
+                model_class,
+                target_path,
+                description,
+                dtype=dtype,
+                attention=attention,
+                trust_remote_code=trust_remote_code,
+            )
+    print(f"target: {modelslim.summary(model)}")
     return model.requires_grad_(False).eval()
+
+
+def check_quantized(model) -> None:
+    """On the NPU, every quantized matmul has to agree with its fp64 replay."""
+    report = modelslim.check_npu(model, generator=torch.Generator().manual_seed(0))
+    for kind, gap in report.items():
+        print(f"  {kind}: NPU op against its fp64 replay, largest gap {gap:.4f}")
+    bad = {kind: gap for kind, gap in report.items() if gap > modelslim.TOLERANCE}
+    if bad:
+        raise ValueError(
+            "the quantized matmul disagrees with its replay, so the checkpoint "
+            f"is not being run the way it was quantized: {bad}"
+        )
 
 
 def place_layers(model, devices) -> torch.device:
@@ -390,12 +416,25 @@ class _TappedKV(_KVChunks):
             layer = stack.layers[index]
             tensors = {
                 "norm": layer.input_layernorm.weight,
-                "k_proj": layer.self_attn.k_proj.weight,
-                "v_proj": layer.self_attn.v_proj.weight,
                 "k_norm": layer.self_attn.k_norm.weight,
             }
+            # a quantized projection goes in as the module: TargetKV copies it
+            for name in ("k_proj", "v_proj"):
+                projection = getattr(layer.self_attn, name)
+                tensors[name] = (
+                    projection.weight
+                    if isinstance(projection, torch.nn.Linear)
+                    else projection
+                )
             layers.append(
-                {name: t.detach().to(target.home) for name, t in tensors.items()}
+                {
+                    name: (
+                        value.detach().to(target.home)
+                        if torch.is_tensor(value)
+                        else value
+                    )
+                    for name, value in tensors.items()
+                }
             )
         parameter = next(draft.parameters())
         self.device, self.dtype = parameter.device, parameter.dtype
@@ -906,6 +945,7 @@ def build(
     )
     place_layers(model, devices)
     target = Target(model)
+    check_quantized(model)
     draft = AutoDraftModel.from_pretrained(
         draft_path, dtype=dtype, trust_remote_code=trust_remote_code
     )

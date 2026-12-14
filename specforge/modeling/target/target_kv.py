@@ -10,6 +10,7 @@ layer and replays them, frozen and replicated, on the online wrapper.
 
 from __future__ import annotations
 
+import copy
 from typing import Optional
 
 import torch
@@ -20,6 +21,7 @@ from specforge.modeling.target.checkpoint import (
     load_selected_tensors,
     resolve_checkpoint_dir,
 )
+from specforge.modeling.target.modelslim import LEAVES, read_description, take
 from specforge.modeling.target.target_utils import target_text_config
 
 _EMBED_SUFFIX = "embed_tokens.weight"
@@ -127,8 +129,8 @@ def check_tkv_target(
         )
     if getattr(target_config, "quantization_config", None) is not None:
         raise ValueError(
-            "tkv supports floating-point target checkpoints only: a quantized "
-            "target writes a different cache"
+            "tkv reads the K/V projections of floating-point and msModelSlim "
+            "checkpoints only: this target carries a quantization_config"
         )
     declared = str(
         getattr(target_config, "dtype", None)
@@ -138,8 +140,8 @@ def check_tkv_target(
     declared = declared.split(".")[-1].lower()
     if declared and declared not in _FLOAT_DTYPES:
         raise ValueError(
-            "tkv supports floating-point target checkpoints only, the target "
-            f"declares dtype={declared!r}"
+            "tkv reads the K/V projections of floating-point and msModelSlim "
+            f"checkpoints only, the target declares dtype={declared!r}"
         )
     if draft_model.tkv_config["knorm_init"]:
         target_eps = float(getattr(text_config, "rms_norm_eps", 1e-6))
@@ -160,6 +162,11 @@ class TargetKV(nn.Module):
     capture ``[b, s, layers, hidden]``; layer ``i`` reads tap ``i``. K comes
     out normed and rotated exactly as the target wrote it into its cache, so
     the draft must not touch it again.
+
+    Each layer is a dict of its ``norm`` and ``k_norm`` weights and its
+    ``k_proj`` and ``v_proj``: weight tensors, or modules when the target is
+    an msModelSlim checkpoint and they are quantized. The K/V then go through
+    the same matmul as in the engine, whose cache the draft will read.
     """
 
     def __init__(
@@ -181,11 +188,18 @@ class TargetKV(nn.Module):
             "v_proj": (width, hidden_size),
             "k_norm": (head_dim,),
         }
+
+        def shape_of(layer, name):
+            module = layer[name]
+            if isinstance(module, nn.Module):
+                return (module.out_features, module.in_features)
+            return tuple(module.shape)
+
         wrong = {
-            f"layers.{index}.{name}": tuple(layer[name].shape)
+            f"layers.{index}.{name}": shape_of(layer, name)
             for index, layer in enumerate(layers)
             for name in _TENSORS
-            if tuple(layer[name].shape) != expected[name]
+            if shape_of(layer, name) != expected[name]
         }
         if wrong:
             raise ValueError(
@@ -197,7 +211,7 @@ class TargetKV(nn.Module):
         self.head_dim = head_dim
         self.eps = float(eps)
         self.rotary_emb = PartialRotaryEmbedding(rotary_dim, rope_theta)
-        for name in _TENSORS:
+        for name in ("norm", "k_norm"):
             setattr(
                 self,
                 f"{name}_w",
@@ -206,6 +220,22 @@ class TargetKV(nn.Module):
                     requires_grad=False,
                 ),
             )
+        for name in ("k_proj", "v_proj"):
+            if isinstance(layers[0][name], nn.Module):
+                setattr(
+                    self,
+                    name,
+                    nn.ModuleList(copy.deepcopy(layer[name]) for layer in layers),
+                )
+            else:
+                setattr(
+                    self,
+                    f"{name}_w",
+                    nn.Parameter(
+                        torch.stack([layer[name].detach() for layer in layers]),
+                        requires_grad=False,
+                    ),
+                )
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor, dtype) -> torch.Tensor:
         # Zero-centred RMSNorm, the Qwen3.5 convention: scale by (1 + weight).
@@ -218,8 +248,8 @@ class TargetKV(nn.Module):
         batch, seq_len = taps.shape[:2]
         x = self._norm(taps, self.norm_w, taps.dtype)
         x = x.permute(2, 0, 1, 3).reshape(self.num_layers, batch * seq_len, -1)
-        k = torch.bmm(x, self.k_proj_w.transpose(1, 2))
-        v = torch.bmm(x, self.v_proj_w.transpose(1, 2))
+        k = self._project("k_proj", x)
+        v = self._project("v_proj", x)
         shape = (self.num_layers, batch, seq_len, self.num_kv_heads, self.head_dim)
         k = self._norm(k.view(shape), self.k_norm_w[:, None, None, None, :], taps.dtype)
         cos, sin = self.rotary_emb(taps, position_ids)
@@ -227,6 +257,13 @@ class TargetKV(nn.Module):
             k.permute(0, 1, 3, 2, 4), cos[None, :, None], sin[None, :, None]
         )
         return k, v.view(shape).permute(0, 1, 3, 2, 4)
+
+    def _project(self, name: str, x: torch.Tensor) -> torch.Tensor:
+        """``x`` is ``[layers, b * s, hidden]``; one bmm, or layer by layer."""
+        modules = self._modules.get(name)
+        if modules is None:
+            return torch.bmm(x, getattr(self, f"{name}_w").transpose(1, 2))
+        return torch.stack([module(x[index]) for index, module in enumerate(modules)])
 
     def init_draft_k_norm(self, draft_model) -> None:
         """Start each draft ``k_norm`` where the target's is.
@@ -259,25 +296,41 @@ def load_target_kv(
             f"end with {_EMBED_SUFFIX!r}, got {embed_key!r}"
         )
     prefix = embed_key[: -len(_EMBED_SUFFIX)]
+    directory = resolve_checkpoint_dir(target_path, cache_dir=cache_dir)
+    description = read_description(directory) or {}
 
     def key_of(layer, name):
         return f"{prefix}layers.{layer}.{_SUBKEYS[name]}"
 
+    # A quantized projection brings its scales along.
+    extras = {
+        f"{key_of(layer, name)[:-len('.weight')]}.{leaf}"
+        for layer in kv_layer_ids
+        for name in ("k_proj", "v_proj")
+        for leaf in LEAVES
+    }
     keys = {key_of(layer, name) for layer in kv_layer_ids for name in _TENSORS}
-    tensors = load_selected_tensors(
-        resolve_checkpoint_dir(target_path, cache_dir=cache_dir),
-        lambda key: key in keys,
-    )
+    tensors = load_selected_tensors(directory, lambda key: key in keys | extras)
     missing = sorted(keys - tensors.keys())
     if missing:
         raise ValueError(
             "tkv needs the target's attention projections; missing from the "
             f"checkpoint: {missing}"
         )
-    layers = [
-        {name: tensors[key_of(layer, name)] for name in _TENSORS}
-        for layer in kv_layer_ids
-    ]
+    dtype = tensors[key_of(kv_layer_ids[0], "norm")].dtype
+    layers = []
+    for layer in kv_layer_ids:
+        entry = {name: tensors[key_of(layer, name)] for name in ("norm", "k_norm")}
+        for name in ("k_proj", "v_proj"):
+            key = key_of(layer, name)
+            kind = description.get(key, "FLOAT")
+            if kind == "FLOAT":
+                entry[name] = tensors[key]
+                continue
+            projection = take(kind, tensors, key[: -len(".weight")])
+            projection.finish(dtype)
+            entry[name] = projection
+        layers.append(entry)
     text_config = target_text_config(target_config)
     return TargetKV(
         layers,

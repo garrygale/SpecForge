@@ -30,6 +30,10 @@ MOONCAKE_MASTER_SERVER_ADDR, and the rest as for a training run).  The server
 is launched with --spec-capture-aux-layer-ids equal to the draft's
 target_layer_ids, as for the training run.
 
+A target quantized by msModelSlim (a quant_model_description.json) is loaded
+as quantized.  Its K/V projections then run the engines' matmul, and on the
+NPU each is first checked against its fp64 replay.
+
 Without a server, the same analysis runs on the HF copy alone: the target's own
 layer input has to pass and the same taps one layer early have to fail.
   python probes/probe_tkv_taps.py --selftest --target-model-path ... \\
@@ -396,8 +400,13 @@ def main(argv=None) -> int:
     acceptance.place_layers(model, devices)
     target = acceptance.Target(model)
     check_tkv_target(draft, target.model.config)
+    acceptance.check_quantized(target.model)
+    projections = [
+        getattr(target.stack.layers[layer].self_attn.k_proj, "kind", "FLOAT")
+        for layer in draft.kv_layer_ids
+    ]
     print(
-        f"HF copy of the target over {devices}; "
+        f"HF copy of the target over {devices}; K/V projections {projections}; "
         f"draft taps {list(draft.target_layer_ids)}"
     )
     if args.selftest:
