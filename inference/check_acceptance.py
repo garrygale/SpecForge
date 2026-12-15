@@ -19,6 +19,11 @@ Two torch paths of the target, HF's loop over the MoE experts and its chunked
 delta rule on short chunks, are swapped for batched forms at start-up, each
 kept only where it matches the stock layer on the device; ``--no-fast-path``
 keeps the stock ones. The run prints how long each phase took.
+
+``--server-url`` verifies against the SGLang spec-capture server the online
+runs use: each step sends the committed prefix and its chunk, and reads back
+the hidden state before lm_head and the taps. Nothing of the target is loaded
+but its embedding, its lm_head and, for a tkv draft, the K/V projections.
 """
 
 from __future__ import annotations
@@ -108,6 +113,8 @@ def run_acceptance_check(
     out_dir: str = _OUT_DIR,
     trust_remote_code: bool = True,
     fast_path: bool = True,
+    server_url: Optional[str] = None,
+    server_timeout: float = 300.0,
 ) -> dict[str, Any]:
     """One shard of one benchmark: the call the command line makes."""
     device = _resolve_device(npu_id)
@@ -156,6 +163,8 @@ def run_acceptance_check(
         check_lossless=check_lossless,
         trust_remote_code=trust_remote_code,
         fast_path=fast_path,
+        server_url=server_url,
+        server_timeout=server_timeout,
     )
 
 
@@ -245,6 +254,20 @@ def _parser() -> argparse.ArgumentParser:
         "(serving) or the taps it was trained on",
     )
     add("--attention", default="sdpa", choices=["sdpa", "eager"])
+    add(
+        "--server-url",
+        default=None,
+        help="verify against SGLang's spec-capture server here instead of a "
+        "local copy of the target: it must run with --enable-spec-capture "
+        "and the draft's taps as --spec-capture-aux-layer-ids, and the shell "
+        "needs the Mooncake variables of a training run",
+    )
+    add(
+        "--server-timeout",
+        type=float,
+        default=300.0,
+        help="seconds to wait for one capture request",
+    )
     add(
         "--no-fast-path",
         dest="fast_path",

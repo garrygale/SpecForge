@@ -21,6 +21,10 @@ Two torch paths of the target are slow enough to dominate a run on the NPU:
 HF's loop over the MoE experts, and its chunked delta rule on the short
 chunks of a verify step. ``accelerate`` swaps in batched forms at start-up,
 each kept only where it matches the stock layer on the device.
+
+With ``server_url`` the target is not loaded at all: SGLang's spec-capture
+server answers every chunk with the hidden state before lm_head and the taps
+(``inference/server_target.py``).
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ import transformers
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.cache_utils import DynamicCache
 
+from inference.server_target import CaptureClient, ServerTarget, load_heads
 from specforge.algorithms.common.dflash_family_model import OnlineDFlashModel
 from specforge.modeling.auto import AutoDraftModel
 from specforge.modeling.draft.dflash import (
@@ -50,7 +55,11 @@ from specforge.modeling.draft.dflash import (
     is_complete_block,
 )
 from specforge.modeling.target import modelslim
-from specforge.modeling.target.target_kv import TargetKV, check_tkv_target
+from specforge.modeling.target.target_kv import (
+    TargetKV,
+    check_tkv_target,
+    load_target_kv,
+)
 from specforge.training.model_utils import resolve_mask_token_id
 
 GREEDY = 1e-5
@@ -502,6 +511,7 @@ class Target:
         self.model = model
         self.stack = _stack(model)
         self.head = _target_lm_head(model)
+        self.embed_tokens = _target_embed_tokens(model)
         self.home = next(self.head.parameters()).device
         self.reset()
 
@@ -551,6 +561,18 @@ class Target:
             for name, value in zip(STATE_NAMES, saved):
                 if value is not None:
                     getattr(layer, name).copy_(value)
+
+    def truncate(
+        self,
+        chunk: list[int],
+        start: int,
+        keep: int,
+        snapshot,
+        output_hidden_states: bool = True,
+    ):
+        """Keep the first ``keep`` tokens of a verify chunk and drop the rest of it."""
+        self.rollback(start, snapshot)
+        return self.run(chunk[:keep], start, output_hidden_states=output_hidden_states)
 
 
 def plain_greedy(target: Target, prompt: list[int], count: int) -> list[int]:
@@ -622,52 +644,54 @@ class _CachedKV(_KVChunks):
             )
 
 
+def _tapped_module(draft, stack):
+    """The frozen K/V projections of the paired layers, from the target's own."""
+    layers = []
+    for index in draft.kv_layer_ids:
+        layer = stack.layers[index]
+        tensors = {
+            "norm": layer.input_layernorm.weight,
+            "k_norm": layer.self_attn.k_norm.weight,
+        }
+        # a quantized projection goes in as the module: TargetKV copies it
+        for name in ("k_proj", "v_proj"):
+            projection = getattr(layer.self_attn, name)
+            tensors[name] = (
+                projection.weight
+                if isinstance(projection, torch.nn.Linear)
+                else projection
+            )
+        layers.append(
+            {
+                name: value.detach() if torch.is_tensor(value) else value
+                for name, value in tensors.items()
+            }
+        )
+    return TargetKV(
+        layers,
+        num_kv_heads=int(stack.config.num_key_value_heads),
+        head_dim=int(
+            getattr(stack.config, "head_dim", None)
+            or stack.config.hidden_size // stack.config.num_attention_heads
+        ),
+        rotary_dim=draft.tkv_config["rotary_dim"],
+        rope_theta=draft.tkv_config["rope_theta"],
+        eps=float(stack.config.rms_norm_eps),
+    )
+
+
 class _TappedKV(_KVChunks):
     """Context K/V rebuilt from the taps: the frozen projections, the training path."""
 
     needs_hidden_states = True
 
-    def __init__(self, draft, target: Target):
-        stack = target.stack
-        layers = []
-        for index in draft.kv_layer_ids:
-            layer = stack.layers[index]
-            tensors = {
-                "norm": layer.input_layernorm.weight,
-                "k_norm": layer.self_attn.k_norm.weight,
-            }
-            # a quantized projection goes in as the module: TargetKV copies it
-            for name in ("k_proj", "v_proj"):
-                projection = getattr(layer.self_attn, name)
-                tensors[name] = (
-                    projection.weight
-                    if isinstance(projection, torch.nn.Linear)
-                    else projection
-                )
-            layers.append(
-                {
-                    name: (
-                        value.detach().to(target.home)
-                        if torch.is_tensor(value)
-                        else value
-                    )
-                    for name, value in tensors.items()
-                }
-            )
+    def __init__(self, draft, target: Target, module: Optional[TargetKV] = None):
         parameter = next(draft.parameters())
         self.device, self.dtype = parameter.device, parameter.dtype
         self.target = target
         self.layers = list(draft.target_layer_ids)  # capture ids of the kv layers
-        self.module = TargetKV(
-            layers,
-            num_kv_heads=int(stack.config.num_key_value_heads),
-            head_dim=int(
-                getattr(stack.config, "head_dim", None)
-                or stack.config.hidden_size // stack.config.num_attention_heads
-            ),
-            rotary_dim=draft.tkv_config["rotary_dim"],
-            rope_theta=draft.tkv_config["rope_theta"],
-            eps=float(stack.config.rms_norm_eps),
+        self.module = (
+            _tapped_module(draft, target.stack) if module is None else module
         ).to(self.device, self.dtype)
         self.reset()
 
@@ -700,7 +724,16 @@ def _parity_ok(report: dict[str, tuple[float, float]]) -> bool:
 class Context:
     """What the draft reads left of its anchor: the taps and, under tkv, the K/V."""
 
-    def __init__(self, draft, target: Target, tkv_source: str = "cache"):
+    def __init__(
+        self,
+        draft,
+        target: Target,
+        tkv_source: str = "cache",
+        module: Optional[TargetKV] = None,
+        audit: bool = True,
+    ):
+        """``module`` is a ``TargetKV`` built elsewhere (a target with no body here);
+        ``audit`` off leaves the other tkv source out."""
         self.draft, self.target = draft, target
         self.home = target.home
         self.tkv = bool(getattr(draft, "tkv", False))
@@ -710,13 +743,15 @@ class Context:
         self.last_hidden = []
         self.length = 0
         self.parity = None
+        self.audit = None
         if self.tkv:
             sources = {
-                "cache": _CachedKV(draft, target),
-                "taps": _TappedKV(draft, target),
+                "cache": lambda: _CachedKV(draft, target),
+                "taps": lambda: _TappedKV(draft, target, module),
             }
-            self.kv = sources.pop(tkv_source)
-            self.audit = sources.popitem()[1]
+            self.kv = sources[tkv_source]()
+            if audit:
+                self.audit = sources["taps" if tkv_source == "cache" else "cache"]()
 
     def reset(self) -> None:
         self.taps = []
@@ -786,7 +821,7 @@ class Draft:
         self.wrapper = OnlineDFlashModel(
             draft_model=draft,
             target_lm_head=target.head,
-            target_embed_tokens=_target_embed_tokens(target.model),
+            target_embed_tokens=target.embed_tokens,
             mask_token_id=int(draft.mask_token_id),
             block_size=self.block_size,
             attention_backend="sdpa",
@@ -1016,10 +1051,11 @@ def generate(
         clock["verify"] += now() - began
         if accepted < len(proposals):
             began = now()
-            target.rollback(start, snapshot)
-            out = target.run(
-                [nxt] + proposals[:accepted],
+            out = target.truncate(
+                [nxt] + proposals,
                 start,
+                accepted + 1,
+                snapshot,
                 output_hidden_states=needs_hidden,
             )
             clock["replay"] += now() - began
@@ -1228,6 +1264,32 @@ def apply_quantize(model, quantize: Optional[str]) -> None:
             )
 
 
+def _prepare_draft(
+    draft_path: str,
+    *,
+    dtype: torch.dtype,
+    attention: str,
+    quantize: Optional[str],
+    trust_remote_code: bool,
+    tokenizer,
+    home,
+):
+    draft = AutoDraftModel.from_pretrained(
+        draft_path, dtype=dtype, trust_remote_code=trust_remote_code
+    )
+    if draft.mask_token_id is None:
+        draft.mask_token_id = resolve_mask_token_id(
+            explicit=None,
+            tokenizer=tokenizer,
+            embedding_vocab_size=int(draft.config.vocab_size),
+            draft_model=draft,
+        )
+    draft.config._attn_implementation = attention
+    draft.to(home).eval()
+    apply_quantize(draft, quantize)
+    return draft
+
+
 def build(
     draft_path: str,
     target_path: str,
@@ -1256,24 +1318,128 @@ def build(
     check_quantized(model)
     switched = accelerate(model, target.stack.config) if fast_path else None
     log(f"fast path: {_fast_line(switched)}")
-    draft = AutoDraftModel.from_pretrained(
-        draft_path, dtype=dtype, trust_remote_code=trust_remote_code
+    draft = _prepare_draft(
+        draft_path,
+        dtype=dtype,
+        attention=attention,
+        quantize=quantize,
+        trust_remote_code=trust_remote_code,
+        tokenizer=tokenizer,
+        home=target.home,
     )
-    if draft.mask_token_id is None:
-        draft.mask_token_id = resolve_mask_token_id(
-            explicit=None,
-            tokenizer=tokenizer,
-            embedding_vocab_size=int(draft.config.vocab_size),
-            draft_model=draft,
-        )
-    draft.config._attn_implementation = attention
-    draft.to(target.home).eval()
-    apply_quantize(draft, quantize)
     if getattr(draft, "tkv", False):
         check_tkv_target(draft, target.model.config)
     elif tkv_source != "cache":
         raise ValueError(f"--tkv-source {tkv_source!r} needs a tkv draft")
     return Draft(draft, target, Context(draft, target, tkv_source))
+
+
+def _store_config(target_path: str, draft_path: str, server_url: str, strategy: str):
+    """The training config a Mooncake store is set up from, at its smallest."""
+    from specforge.config import Config
+
+    return Config.model_validate(
+        {
+            "model": {
+                "target_model_path": target_path,
+                "draft_model_config": os.path.join(draft_path, "config.json"),
+                "target_backend": "sglang",
+            },
+            "data": {"train_data_path": "acceptance.jsonl"},
+            "training": {
+                "strategy": strategy,
+                "max_steps": 1,
+                "batch_size": 1,
+                "accumulation_steps": 1,
+            },
+            "run_id": "acceptance",
+            "deployment": {
+                "mode": "disaggregated",
+                "disaggregated": {
+                    "control_dir": "acceptance",
+                    "backend": "mooncake",
+                    "server_urls": [server_url],
+                },
+            },
+        }
+    )
+
+
+def build_server(
+    draft_path: str,
+    target_path: str,
+    *,
+    server_url: str,
+    dtype: torch.dtype,
+    home,
+    attention: str = "sdpa",
+    quantize: Optional[str] = None,
+    trust_remote_code: bool = False,
+    tokenizer=None,
+    timeout: float = 300.0,
+    store=None,
+    post=None,
+    log=print,
+) -> Draft:
+    """A target answered by the capture server at ``server_url``.
+
+    Only the target's embedding, lm_head and, for a tkv draft, the paired
+    layers' K/V projections are loaded here; a tkv draft rebuilds its context
+    K/V from the taps, the training path, since the server's cache is not
+    handed out. ``tkv_source`` does not apply here.
+    """
+    home = torch.device(home)
+    heads, embed_key = load_heads(
+        target_path, dtype=dtype, device=home, trust_remote_code=trust_remote_code
+    )
+    draft = _prepare_draft(
+        draft_path,
+        dtype=dtype,
+        attention=attention,
+        quantize=quantize,
+        trust_remote_code=trust_remote_code,
+        tokenizer=tokenizer,
+        home=home,
+    )
+    strategy = (
+        "domino" if getattr(draft, "projector_type", None) == "domino" else "dflash"
+    )
+    if store is None:
+        from specforge.training.disaggregated import _mooncake_store
+
+        store = _mooncake_store(
+            _store_config(target_path, draft_path, server_url, strategy)
+        )
+    client = CaptureClient(
+        server_url,
+        store,
+        strategy=strategy,
+        timeout=timeout,
+        post=post,
+    )
+    target = ServerTarget(heads, client, draft.target_layer_ids, embed_key)
+    module = None
+    if getattr(draft, "tkv", False):
+        rotary_dim, rope_theta = check_tkv_target(draft, target.config)
+        module = load_target_kv(
+            target_path,
+            heads.config,
+            draft.kv_layer_ids,
+            embed_key=embed_key,
+            rotary_dim=rotary_dim,
+            rope_theta=rope_theta,
+        )
+    log(
+        f"target: the capture server at {server_url}; loaded here: embedding, lm_head"
+        + (
+            " and the tkv K/V projections; the context K/V is rebuilt from the taps"
+            if module is not None
+            else ""
+        )
+    )
+    return Draft(
+        draft, target, Context(draft, target, "taps", module=module, audit=False)
+    )
 
 
 def _mean_per_position(records) -> list[Optional[float]]:
@@ -1310,12 +1476,15 @@ def run_check(
     check_lossless: int = 4,
     trust_remote_code: bool = False,
     fast_path: bool = True,
+    server_url: Optional[str] = None,
+    server_timeout: float = 300.0,
     log=print,
 ) -> dict[str, Any]:
     """Evaluate ``problems`` and write their records as JSONL under ``out_dir``.
 
     ``ok`` is False when a problem failed, the loop left plain greedy within
-    its first tokens, or the two tkv sources disagree.
+    its first tokens, or the two tkv sources disagree. With ``server_url`` the
+    target is the capture server there and nothing of its body is loaded.
     """
     from transformers import AutoTokenizer
 
@@ -1323,23 +1492,41 @@ def run_check(
     tokenizer = AutoTokenizer.from_pretrained(
         target_path, trust_remote_code=trust_remote_code
     )
-    draft = build(
-        draft_path,
-        target_path,
-        devices=devices,
-        dtype=dtype,
-        tkv_source=tkv_source,
-        attention=attention,
-        quantize=quantize,
-        trust_remote_code=trust_remote_code,
-        tokenizer=tokenizer,
-        fast_path=fast_path,
-        log=log,
+    if server_url:
+        draft = build_server(
+            draft_path,
+            target_path,
+            server_url=server_url,
+            dtype=dtype,
+            home=torch.device(devices[-1]),
+            attention=attention,
+            quantize=quantize,
+            trust_remote_code=trust_remote_code,
+            tokenizer=tokenizer,
+            timeout=server_timeout,
+            log=log,
+        )
+    else:
+        draft = build(
+            draft_path,
+            target_path,
+            devices=devices,
+            dtype=dtype,
+            tkv_source=tkv_source,
+            attention=attention,
+            quantize=quantize,
+            trust_remote_code=trust_remote_code,
+            tokenizer=tokenizer,
+            fast_path=fast_path,
+            log=log,
+        )
+    where = (
+        f"the capture server, draft on {draft.home}"
+        if server_url
+        else f"target over {', '.join(str(d) for d in devices)}, draft on {draft.home}"
     )
     log(
-        f"target over {', '.join(str(d) for d in devices)}, draft on {draft.home}: "
-        f"block_size={draft.block_size}, {draft.num_proposals} proposals per step, "
-        f"T={options.temperature}"
+        f"{where}: block_size={draft.block_size}, {draft.num_proposals} proposals per step, T={options.temperature}"
     )
     if use_chat_template:
         log(
@@ -1396,6 +1583,14 @@ def run_check(
             f"{phase} {spent[phase]:.0f}s" for phase in PHASES if phase in spent
         )
     )
+    client = getattr(draft.target, "client", None)
+    if client is not None and client.rows:
+        log(
+            f"capture server: {client.requests} requests, "
+            f"{sum(client.rows) / len(client.rows):.1f} rows each on average "
+            "(near the chunk length: the committed prefix stayed cached; near "
+            "the prompt length: every request recomputed it)"
+        )
     log(
         f"{len(records)} problems, mean acceptance length {simple} simple, "
         f"{weighted} weighted over complete blocks"
