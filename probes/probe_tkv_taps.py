@@ -36,11 +36,15 @@ NPU each is first checked against its fp64 replay.
 
 The prompt is text from the target's own tokenizer (a built-in paragraph,
 --prompt or --prompt-file), cut to --prompt-tokens; --random-prompt sends
-random token ids instead.  "own input under noise" is the HF copy's own
-instability on that prompt: the cosine between its taps and the same taps
-after its embedding output is perturbed by 0.1% and 1% of its rms.  A server
-tap that sits no nearer than that is not evidence of anything; read the
-server's column against it.
+random token ids instead.  The verdict is in three parts.  "tap ids" asks
+which of the HF copy's layer inputs, two around its own included, each
+server tap is nearest: that answers the capture point even when the two
+implementations drift apart numerically.  "own input under noise" is the HF
+copy's own instability on that prompt, the cosine between its taps and the
+same taps with noise of 0.1% and 1% of its rms on every layer's output; a
+server cosine below it is the implementations differing, not the capture.  A
+line above the table repeats the server cosine by position, every layer:
+drift that grows along the sequence shows there, not in the per-layer rows.
 
 Without a server, the same analysis runs on the HF copy alone: the target's own
 layer input has to pass and the same taps one layer early have to fail.
@@ -62,8 +66,10 @@ PROBE = "tkv-tap-probe"
 # one implementation measured up to 3% (K) on Qwen3.5-0.8B; a one-layer error
 # landed 9-48% away, so a capture also has to sit nearer than half of that.
 TOLERANCE = 0.10
-# Noise on the embedding output, as a fraction of its rms.
+# Noise on every layer's output, as a fraction of its rms.
 NOISE = (0.001, 0.01)
+# Each server tap is looked for this far around its own layer's input.
+NEARBY = (-2, -1, 1, 2)
 PROMPT = (
     "The train left the station at six in the morning. Outside the window, "
     "fields gave way to hills, and a thin mist hung over the river. She opened "
@@ -229,7 +235,7 @@ def _gap(mine, theirs):
 
 
 def _noisy(target, tokens, taps):
-    """The taps once the embedding output carries noise: one ``[n, L, H]`` per level."""
+    """The taps once every layer's output carries noise: one ``[n, L, H]`` per level."""
     import torch
 
     generator = torch.Generator().manual_seed(1)
@@ -237,18 +243,23 @@ def _noisy(target, tokens, taps):
     for level in NOISE:
 
         def perturb(module, args, output):
-            noise = torch.randn(output.shape, generator=generator).to(output)
-            rms = output.float().pow(2).mean().sqrt().to(output)
-            return output + level * rms * noise
+            state = output[0] if isinstance(output, tuple) else output
+            noise = torch.randn(state.shape, generator=generator).to(state)
+            rms = state.float().pow(2).mean().sqrt().to(state)
+            state = state + level * rms * noise
+            return (state, *output[1:]) if isinstance(output, tuple) else state
 
-        handle = target.stack.embed_tokens.register_forward_hook(perturb)
+        handles = [
+            layer.register_forward_hook(perturb) for layer in target.stack.layers
+        ]
         try:
             target.reset()
             with torch.no_grad():
                 out = target.run(tokens, 0)
             states.append(target.states(out, taps, slice(None))[0].float().cpu())
         finally:
-            handle.remove()
+            for handle in handles:
+                handle.remove()
     return states
 
 
@@ -291,11 +302,47 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
                     margins[index], _gap(built[index], cached[index]).item()
                 )
     captured = captured.to(entered.device).float()
-    flat = lambda tensor: tensor.float().reshape(len(taps), -1)  # noqa: E731
+
+    # Taps arrive [n, L, H]: a row of the comparison is one layer, every token.
+    def flat(tensor):
+        return tensor.float().permute(1, 0, 2).reshape(len(taps), -1)
+
     mine, theirs = flat(captured), flat(entered[0])
     difference = (mine - theirs).abs().amax(dim=1)
     difference = difference / theirs.abs().amax(dim=1).clamp_min(1e-6)
     cosine = torch.nn.functional.cosine_similarity(mine, theirs, dim=1)
+    # Which layer's input each server tap is nearest: that still says "its own"
+    # when the numbers have drifted.
+    depth, best, nearest = len(target.stack.layers), cosine.tolist(), [0] * len(taps)
+    for shift in NEARBY:
+        wanted = [
+            (index, tap + shift)
+            for index, tap in enumerate(taps)
+            if 0 <= tap + shift < depth
+        ]
+        if not wanted:
+            continue
+        moved = target.states(out, [layer for _, layer in wanted], slice(None))[0]
+        for row, (index, _) in enumerate(wanted):
+            near = torch.nn.functional.cosine_similarity(
+                mine[index],
+                moved[:, row].float().reshape(-1).to(mine.device),
+                dim=0,
+            ).item()
+            if near > best[index]:
+                best[index], nearest[index] = near, shift
+    # Drift can grow along the sequence instead of with depth: the same
+    # comparison by position, every layer.
+    count = len(tokens)
+    width = 8 if count % 8 == 0 else count
+    by_position = torch.nn.functional.cosine_similarity(
+        captured.reshape(count, -1), entered[0].float().reshape(count, -1), dim=1
+    )
+    print(
+        "server tap cosine by position, every layer,"
+        f" {width} tokens per number:"
+        " " + " ".join(f"{value:.4f}" for value in by_position.view(-1, width).mean(1).tolist())
+    )
     # The noise runs replace the target's cache; ``cache`` above is the clean one.
     noise = torch.stack(
         [
@@ -308,9 +355,10 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
     print(
         "  tap  kv layer | server tap vs own input: rel diff, cosine"
         f" | own input under {NOISE[0]:.1%}, {NOISE[1]:.0%} noise: cosine"
+        " | nearest"
     )
     print("        | K vs cache: server, own | V likewise | one-layer error")
-    ok, own, server, lowest = True, 0.0, 0.0, 1.0
+    ok, own, server, lowest, lost = True, 0.0, 0.0, 1.0, []
     for index, (tap, layer) in enumerate(zip(taps, layers)):
         pairs = {
             (side, name): _gap(built[name][index], cached[index]).item()
@@ -321,30 +369,66 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
             pairs[(0, name)] <= TOLERANCE and pairs[(0, name)] < 0.5 * margins[index]
             for name in range(2)
         )
+        if not good and any(
+            pairs[(0, name)] >= margins[index] for name in range(2)
+        ):
+            lost.append(layer)  # as far from the cache as a one-layer error
         ok = ok and good
         own = max(own, pairs[(1, 0)], pairs[(1, 1)])
         server = max(server, pairs[(0, 0)], pairs[(0, 1)])
         lowest = min(lowest, cosine[index].item())
+        flag = (
+            ""
+            if good
+            else "   <-- as far as a one-layer error"
+            if layer in lost
+            else "   <-- over tolerance"
+        )
         print(
             f"  {tap:>3}  {layer:>8}"
             f" | {difference[index]:.4f}, {cosine[index]:.6f}"
             f" | {noise[0, index]:.4f}, {noise[1, index]:.4f}"
+            f" | {nearest[index]:+d}"
             f" | {pairs[(0, 0)]:.4f}, {pairs[(1, 0)]:.4f}"
             f" | {pairs[(0, 1)]:.4f}, {pairs[(1, 1)]:.4f}"
-            f" | {margins[index]:.4f}{'' if good else '   <-- over tolerance'}"
+            f" | {margins[index]:.4f}{flag}"
         )
+    if any(nearest):
+        print(
+            "tap ids: WRONG, a server tap is nearer another layer's input "
+            f"(offsets {nearest})"
+        )
+    elif lost:
+        print(
+            "tap ids: UNCLEAR at layers "
+            f"{lost}: their server taps sit as far from the cache as a one-layer error"
+        )
+    else:
+        print("tap ids: every server tap is nearest the input of its own layer")
     print(
         f"K/V rebuilt from the HF copy's own taps: at most {own:.4f} from its "
         f"cache; from the server's taps: at most {server:.4f}"
+    )
+    below = [int((cosine < noise[level]).sum()) for level in range(len(NOISE))]
+    print(
+        f"server cosine below the HF copy's own under {NOISE[0]:.1%} / "
+        f"{NOISE[1]:.0%} noise at {below[0]} / {below[1]} of {len(taps)} layers"
     )
     if ok:
         print("PROBE OK")
     elif own > TOLERANCE:
         print(f"PROBE FAILED: the rebuild itself sits {own:.4f} from the cache")
     else:
+        where = (
+            f"every layer by more than {NOISE[0]:.1%} noise moves the HF copy's own"
+            if below[0] == len(taps)
+            else f"no layer by more than {NOISE[-1]:.0%} noise moves the HF copy's own"
+            if below[-1] == 0
+            else "some layers beyond what noise moves the HF copy's own, some within"
+        )
         print(
-            "PROBE FAILED: the server's taps differ from the HF copy's own "
-            f"layer inputs (cosine {lowest:.4f} at worst)"
+            "PROBE FAILED: the server's taps differ from the HF copy's own layer "
+            f"inputs (cosine {lowest:.4f} at worst), {where}"
         )
     return ok
 
