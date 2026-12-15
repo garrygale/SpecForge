@@ -943,6 +943,19 @@ class OnlineDFlashModel(nn.Module):
                 }
 
         draft_kwargs = {}
+        if getattr(self.draft_model, "tkv", False):
+            # Frozen target projections rebuild the paired layers' cached K/V
+            # from the taps; the draft must not derive its context K/V itself.
+            target_kv = getattr(self, "target_kv", None)
+            if target_kv is None:
+                raise ValueError(
+                    "tkv drafts need the frozen target_kv module on the "
+                    "training wrapper; model_providers attaches it"
+                )
+            taps = hidden_states.reshape(
+                bsz, seq_len, -1, self.draft_model.target_hidden_size
+            )
+            draft_kwargs["context_kv"] = target_kv(taps, context_position_ids)
         if self.attention_backend == "flex_attention":
             # DFlash's dynamic short-query batches are training/prefill shaped,
             # not autoregressive decoding.  AUTO may route q_len < 128 to the

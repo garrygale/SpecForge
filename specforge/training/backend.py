@@ -180,12 +180,13 @@ class FSDPTrainingBackend(TrainingBackend):
         """Return frozen target tables that should remain replicated.
 
         DFlash-family wrappers carry the target embedding and LM head only for
-        inference inside the loss.  Sharding those frozen tables makes FSDP
+        inference inside the loss, and tkv wrappers the frozen projections
+        that rebuild the target's K/V.  Sharding those frozen tables makes FSDP
         all-gather them before every optimizer window without saving optimizer
         memory, which is the wrong trade-off for the current trainer recipes.
         """
         modules = []
-        for name in ("lm_head", "embed_tokens"):
+        for name in ("lm_head", "embed_tokens", "target_kv"):
             module = getattr(model, name, None)
             if not isinstance(module, nn.Module):
                 continue

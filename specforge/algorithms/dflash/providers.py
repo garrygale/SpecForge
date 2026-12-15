@@ -54,6 +54,7 @@ def build_step(wrapped_model, *, target_head=None, **_options):
 
 def resume_contract(_config, draft_model, training_model):
     """Persist resolved DFlash architecture, sampling, and loss semantics."""
+    from specforge.algorithms.model_providers import tkv_resume_contract
     from specforge.modeling.draft.dflash import (
         resolve_training_sliding_draft_causal,
     )
@@ -76,6 +77,7 @@ def resume_contract(_config, draft_model, training_model):
         "dflash_lk_loss_type": training_model.lk_loss_type,
         "dflash_kl_scale": float(training_model.kl_scale),
         "dflash_kl_decay": float(training_model.kl_decay),
+        **tkv_resume_contract(draft_model, ALGORITHM_NAME),
     }
     if getattr(draft_model, "candidate_selector", None) is not None:
         method_config = dict(getattr(draft_model.config, "dflash_config", None) or {})

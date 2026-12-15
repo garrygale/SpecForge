@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Merge per-NPU acceptance-length logs into one JSON result."""
+"""Merge per-NPU acceptance-length logs into one JSON result.
+
+usage: merge_results.py [--dir DIR] TIMESTAMP    the evaluator's logs, by default
+                                                    under outputs/acceptance
+       merge_results.py --files LOG [LOG ...]
+"""
 
 import glob
 import json
 import os
 import sys
 from typing import Any, Optional
+
+_DEFAULT_OUT_DIR = os.path.join("outputs", "acceptance")
 
 
 def aggregate_stats(
@@ -59,32 +66,28 @@ def merge_logs(file_paths: list[str]) -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    if "--files" in sys.argv:
-        index = sys.argv.index("--files")
-        file_paths = sys.argv[index + 1 :]
-    elif len(sys.argv) == 2:
-        timestamp = sys.argv[1]
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        pattern = os.path.join(
-            script_dir, f"{timestamp}_acceptance_lengths_npu*.jsonl"
-        )
+    args = sys.argv[1:]
+    if "--files" in args:
+        file_paths = args[args.index("--files") + 1 :]
+    else:
+        out_dir = _DEFAULT_OUT_DIR
+        if "--dir" in args:
+            at = args.index("--dir")
+            out_dir, args = args[at + 1], args[:at] + args[at + 2 :]
+        if len(args) != 1:
+            print(__doc__)
+            return 1
+        pattern = os.path.join(out_dir, f"{args[0]}_acceptance_lengths_npu*.jsonl")
         file_paths = sorted(glob.glob(pattern))
         if not file_paths:
             print(f"No log files found matching: {pattern}")
             return 1
-    else:
-        print(__doc__)
-        return 1
 
     entries = merge_logs(file_paths)
     simple, weighted = aggregate_stats(entries)
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    timestamp = "merged"
-    if file_paths:
-        timestamp = os.path.basename(file_paths[0]).split("_")[0]
-    output_path = os.path.join(
-        script_dir, f"{timestamp}_acceptance_lengths_merged.json"
-    )
+    timestamp = os.path.basename(file_paths[0]).split("_")[0]
+    log_dir = os.path.dirname(os.path.abspath(file_paths[0]))
+    output_path = os.path.join(log_dir, f"{timestamp}_acceptance_lengths_merged.json")
     merged = {
         "summary": {
             "overall_mean_acceptance_length_simple": simple,

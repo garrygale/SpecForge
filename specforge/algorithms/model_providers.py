@@ -453,6 +453,13 @@ def describe_draft_features(draft_model: Any) -> str:
         )
     if dflash_config.get("target_tap_norm"):
         features.append("target_tap_norm")
+    if dflash_config.get("tkv"):
+        features.append(
+            "tkv(kv_layer_ids={k}{n})".format(
+                k=list(dflash_config.get("kv_layer_ids") or ()),
+                n=", k_norm from target" if dflash_config.get("tkv_knorm_init") else "",
+            )
+        )
     if int(dflash_config.get("attn_sink", 0) or 0):
         features.append(f"attn_sink={dflash_config.get('attn_sink')}")
     if dflash_config.get("heterogeneous_kv"):
@@ -517,6 +524,51 @@ def _print_on_launch_rank0(message: str) -> None:
         print(message, flush=True)
 
 
+def tkv_resume_contract(draft_model: Any, strategy: str) -> Dict[str, Any]:
+    """tkv keys for a resume contract; empty for every other draft.
+
+    Recorded only for tkv drafts: the resume checker treats every persisted
+    key as required, so a run cannot be resumed across the switch.
+    """
+
+    if not getattr(draft_model, "tkv", False):
+        return {}
+    contract = {
+        f"{strategy}_tkv_kv_layer_ids": tuple(
+            int(layer) for layer in draft_model.kv_layer_ids
+        )
+    }
+    if draft_model.tkv_config["knorm_init"]:
+        contract[f"{strategy}_tkv_knorm_init"] = True
+    return contract
+
+
+def _attach_target_kv(cfg: Config, draft_model: Any, model, target_config):
+    """Gate a tkv draft against its target; hand the wrapper the frozen K/V."""
+    from specforge.modeling.target.target_kv import check_tkv_target, load_target_kv
+
+    rotary_dim, rope_theta = check_tkv_target(
+        draft_model, target_config, input_modality=cfg.model.input_modality
+    )
+    if draft_model.tkv_config["knorm_init"] and cfg.model.draft_checkpoint_path:
+        raise ValueError(
+            "tkv_knorm_init is a fresh-start initializer and cannot be combined "
+            "with model.draft_checkpoint_path"
+        )
+    model.target_kv = load_target_kv(
+        cfg.model.target_model_path,
+        target_config,
+        draft_model.kv_layer_ids,
+        embed_key=cfg.model.embedding_key,
+        cache_dir=cfg.model.cache_dir,
+        rotary_dim=rotary_dim,
+        rope_theta=rope_theta,
+    )
+    if draft_model.tkv_config["knorm_init"]:
+        model.target_kv.init_draft_k_norm(draft_model)
+    return model
+
+
 def _build_dflash_family_model(
     cfg: Config,
     draft_model: Any,
@@ -555,7 +607,10 @@ def _build_dflash_family_model(
         "loss_decay_gamma": cfg.training.loss_decay_gamma,
         "objective_chunk_blocks": cfg.training.objective_chunk_blocks,
     }
-    model = model_factory(common).to(device=_device(), dtype=_torch_dtype(cfg))
+    model = model_factory(common)
+    if getattr(draft_model, "tkv", False):
+        model = _attach_target_kv(cfg, draft_model, model, target_parts.config)
+    model = model.to(device=_device(), dtype=_torch_dtype(cfg))
     print_draft_launch_banner(draft_model, training_model=model)
     return AlgorithmModelParts(
         model=model,
@@ -715,6 +770,11 @@ def apply_dflash_overrides(cfg: Config, draft_config: Any) -> None:
 
     requested_layers = cfg.model.draft_num_hidden_layers
     if requested_layers is not None:
+        if method_config.get("tkv"):
+            raise ValueError(
+                "model.draft_num_hidden_layers cannot resize a tkv draft: its "
+                "target_layer_ids and kv_layer_ids are paired per layer"
+            )
         layer_types = draft_config.layer_types
         if len(layer_types) != requested_layers:
             if len(set(layer_types)) > 1:

@@ -50,6 +50,7 @@ def build_step(wrapped_model, *, target_head=None, **_options):
 
 def resume_contract(_config, draft_model, training_model):
     """Persist resolved DSpark model, sampling, and objective semantics."""
+    from specforge.algorithms.model_providers import tkv_resume_contract
     from specforge.modeling.draft.dflash import (
         resolve_training_sliding_draft_causal,
     )
@@ -72,6 +73,7 @@ def resume_contract(_config, draft_model, training_model):
         "dspark_confidence_head_alpha": float(
             training_model.dspark_confidence_head_alpha
         ),
+        **tkv_resume_contract(draft_model, ALGORITHM_NAME),
     }
 
 

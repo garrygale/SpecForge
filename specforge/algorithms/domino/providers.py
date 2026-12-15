@@ -79,6 +79,7 @@ def resolve_optional_tensors(config):
 
 def resume_contract(config, draft_model, training_model):
     """Persist resolved Domino model, sampling, and objective semantics."""
+    from specforge.algorithms.model_providers import tkv_resume_contract
     from specforge.modeling.draft.dflash import (
         resolve_training_sliding_draft_causal,
     )
@@ -161,6 +162,7 @@ def resume_contract(config, draft_model, training_model):
         "domino_l1_loss_alpha": float(training_model.domino_l1_loss_alpha),
         "domino_base_tv_loss": bool(training_model.domino_base_tv_loss),
         "domino_final_tv_loss": bool(training_model.domino_final_tv_loss),
+        **tkv_resume_contract(draft_model, ALGORITHM_NAME),
     }
 
 

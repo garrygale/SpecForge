@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Acceptance-length evaluation for DFlash/Domino draft models.
 
-This is the standalone in-process evaluator used to measure draft acceptance
-without launching a vLLM service. It supports HumanEval, GSM8K, MATH-500,
-MBPP, multi-NPU sharding/merging, and optional NPU W8A8/W4A4/mixed inference
-quantization.
+Standalone and in-process (``scripts/check_acceptance.py``): the draft
+proposes through the training wrapper and the target verifies with exact
+rollback, so at T=0 the committed tokens equal plain greedy decoding. The
+target may span several NPUs (``--target-devices``), a tkv draft reads the
+target's real cache, and any failure exits non-zero. It covers HumanEval,
+GSM8K, MATH-500 and MBPP, multi-NPU problem sharding, and optional NPU
+W8A8/W4A4/mixed quantization of the draft. The loop is
+``inference/acceptance.py``.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -18,63 +21,28 @@ from datetime import datetime
 from typing import Any, Optional
 
 import torch
-from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
-from specforge.modeling.auto import AutoDraftModel
+from inference.acceptance import (
+    Options,
+    aggregate_stats,
+    apply_quantize,
+    build_mbpp_prompt,
+    load_gsm8k,
+    load_humaneval,
+    load_math500,
+    load_mbpp,
+    load_problems,
+    run_check,
+)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def load_humaneval(path: str) -> list[dict[str, Any]]:
-    with open(path, "r", encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
-def load_gsm8k(path: str) -> list[dict[str, Any]]:
-    return load_humaneval(path)
-
-
-def load_math500(path: str) -> list[dict[str, Any]]:
-    return load_humaneval(path)
-
-
-def build_mbpp_prompt(text: str, test_list: list[str]) -> str:
-    tests = "\n".join(test_list)
-    return (
-        "You are an expert Python programmer, and here is your task: "
-        f"{text} Your code should pass these tests:\n\n{tests}\n\n[BEGIN]\n"
-    )
-
-
-def load_mbpp(path: str) -> list[dict[str, Any]]:
-    with open(path, "r", encoding="utf-8") as f:
-        items = json.load(f)
-    problems = []
-    for item in items:
-        text = item.get("prompt") or item.get("text") or ""
-        test_list = item.get("test_list") or []
-        problems.append({**item, "prompt": build_mbpp_prompt(text, test_list)})
-    return problems
-
-
-def aggregate_stats(
-    per_problem_results: list[dict[str, Any]],
-) -> tuple[Optional[float], Optional[float]]:
-    valid = [
-        r
-        for r in per_problem_results
-        if r.get("mean_acceptance_length") is not None
-        and r.get("num_complete_blocks", 0) > 0
-    ]
-    if not valid:
-        return None, None
-    simple_mean = sum(r["mean_acceptance_length"] for r in valid) / len(valid)
-    weights = [r["num_complete_blocks"] for r in valid]
-    weighted_mean = (
-        sum(r["mean_acceptance_length"] * w for r, w in zip(valid, weights))
-        / sum(weights)
-    )
-    return simple_mean, weighted_mean
+_OUT_DIR = os.path.join("outputs", "acceptance")
+_DTYPES = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+_apply_quantize = apply_quantize
 
 
 def _npu_available() -> bool:
@@ -93,93 +61,10 @@ def _resolve_device(npu_id: Optional[int] = None) -> str:
     return "cpu"
 
 
-def _load_target_model(target_path: str, device: str, torch_dtype):
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            target_path,
-            torch_dtype=torch_dtype,
-            trust_remote_code=True,
-        )
-    except Exception:
-        model = AutoModel.from_pretrained(
-            target_path,
-            torch_dtype=torch_dtype,
-            trust_remote_code=True,
-        )
-    model.to(device)
-    model.eval()
-    return model
-
-
-def _target_text_model(target):
-    get_language_model = getattr(target, "get_language_model", None)
-    if callable(get_language_model):
-        language_model = get_language_model()
-        if language_model is not None:
-            return language_model
-    language_model = getattr(target, "language_model", None)
-    if language_model is not None:
-        return language_model
-    candidate = getattr(target, "model", None)
-    if candidate is not None and getattr(candidate, "language_model", None) is not None:
-        return candidate.language_model
-    if (
-        candidate is not None
-        and getattr(candidate, "embed_tokens", None) is not None
-        and getattr(candidate, "lm_head", None) is not None
-    ):
-        return candidate
-    return target
-
-
-def _apply_quantize(model, quantize: Optional[str]) -> None:
-    if quantize not in ("w8a8", "w4a4", "mixed"):
-        return
-    method_config = getattr(model.config, "dflash_config", None) or {}
-    qat_exclude = list(method_config.get("qat_exclude", []) or [])
-    w4a4_layers = set(method_config.get("qat_w4a4_layers", []) or [])
-    stochastic_weight = bool(method_config.get("stochastic_weight", False))
-    if quantize == "w8a8":
-        from specforge.layers.npu_w8a8 import replace_linear_with_npu_w8a8
-
-        replace_linear_with_npu_w8a8(
-            model,
-            w_bit=8,
-            exclude_names=qat_exclude,
-            stochastic_weight=stochastic_weight,
-        )
-    elif quantize == "w4a4":
-        from specforge.layers.npu_w4a4 import replace_linear_with_npu_w4a4
-
-        replace_linear_with_npu_w4a4(
-            model,
-            w_bit=4,
-            exclude_names=qat_exclude + list(w4a4_layers),
-            stochastic_weight=stochastic_weight,
-        )
-        if w4a4_layers:
-            replace_linear_with_npu_w4a4(
-                model,
-                w_bit=4,
-                include_only=w4a4_layers,
-                stochastic_weight=stochastic_weight,
-            )
-    elif quantize == "mixed":
-        from specforge.layers.npu_w4a4 import replace_linear_with_npu_w4a4
-        from specforge.layers.npu_w8a8 import replace_linear_with_npu_w8a8
-
-        replace_linear_with_npu_w8a8(
-            model,
-            w_bit=8,
-            exclude_names=qat_exclude + list(w4a4_layers),
-            stochastic_weight=stochastic_weight,
-        )
-        if w4a4_layers:
-            replace_linear_with_npu_w4a4(
-                model,
-                include_only=w4a4_layers,
-                stochastic_weight=stochastic_weight,
-            )
+def _shard(problems, npu_id, num_npus):
+    if npu_id is None or not num_npus:
+        return problems
+    return [p for index, p in enumerate(problems) if index % num_npus == npu_id]
 
 
 def run_acceptance_check(
@@ -200,224 +85,206 @@ def run_acceptance_check(
     gsm8k_path: Optional[str] = None,
     math500_path: Optional[str] = None,
     mbpp_path: Optional[str] = None,
+    max_problems: Optional[int] = None,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    seed: Optional[int] = None,
+    target_devices: Optional[str] = None,
+    tkv_source: str = "cache",
+    attention: str = "sdpa",
+    dtype: Optional[str] = None,
+    check_lossless: int = 4,
+    out_dir: str = _OUT_DIR,
+    trust_remote_code: bool = True,
 ) -> dict[str, Any]:
+    """One shard of one benchmark: the call the command line makes."""
     device = _resolve_device(npu_id)
-    torch_dtype = torch.bfloat16 if device != "cpu" else torch.float32
-
-    draft_model = AutoDraftModel.from_pretrained(
-        draft_path,
-        torch_dtype=torch_dtype,
-        trust_remote_code=True,
+    devices = (
+        [part.strip() for part in target_devices.split(",")]
+        if target_devices
+        else [device]
     )
-    draft_model.to(device)
-    draft_model.eval()
-    print(f"Draft loaded: block_size={draft_model.block_size}")
-    if quantize:
-        _apply_quantize(draft_model, quantize)
-        print(f"  Applied {quantize} NPU quantization to draft model.")
-
-    target_model = _load_target_model(target_path, device, torch_dtype)
-    tokenizer = AutoTokenizer.from_pretrained(
-        target_path, trust_remote_code=True
-    )
-    stop_token_ids = [tokenizer.eos_token_id]
-    if tokenizer.pad_token_id is not None:
-        stop_token_ids.append(tokenizer.pad_token_id)
-
-    if benchmark == "humaneval":
-        problems = load_humaneval(humaneval_path)
-    elif benchmark == "gsm8k":
-        problems = load_gsm8k(gsm8k_path or humaneval_path)
-    elif benchmark == "math500":
-        problems = load_math500(math500_path or humaneval_path)
-    elif benchmark == "mbpp":
-        problems = load_mbpp(mbpp_path or humaneval_path)
+    on_cpu = all(torch.device(item).type == "cpu" for item in devices)
+    if dtype is None:
+        weight_dtype = torch.float32 if on_cpu else torch.bfloat16
     else:
-        raise ValueError(f"unknown benchmark {benchmark}")
-
-    per_problem = []
-    for idx, prob in enumerate(problems):
-        if num_npus is not None and npu_id is not None and idx % num_npus != npu_id:
-            continue
-        if benchmark == "humaneval":
-            task_id = prob["task_id"]
-            prompt = prob["prompt"]
-        elif benchmark == "gsm8k":
-            task_id = f"gsm8k_{idx}"
-            prompt = f"Question: {prob['question']}\nAnswer:"
-        elif benchmark == "math500":
-            task_id = prob.get("unique_id") or f"math500_{idx}"
-            prompt = prob["problem"]
-        else:
-            task_id = f"mbpp_{prob.get('task_id', idx)}"
-            prompt = prob["prompt"]
-        if universal_prefix:
-            prompt = universal_prefix + prompt
-        if use_chat_template:
-            input_text = tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-            input_ids = tokenizer(
-                input_text,
-                return_tensors="pt",
-                add_special_tokens=False,
-            ).input_ids
-        else:
-            input_ids = tokenizer.encode(prompt, return_tensors="pt")
-        input_ids = input_ids.to(device)
-
-        try:
-            _, stats = draft_model.spec_generate(
-                target=target_model,
-                input_ids=input_ids,
-                max_new_tokens=max_new_tokens,
-                stop_token_ids=stop_token_ids,
-                temperature=temperature,
-                return_acceptance_stats=True,
-            )
-            lengths = stats.get("acceptance_lengths", [])
-            if include_incomplete_blocks:
-                mean_accept = sum(lengths) / len(lengths) if lengths else None
-                num_blocks = len(lengths)
-            else:
-                mean_accept = stats["mean_acceptance_length"]
-                num_blocks = stats["num_complete_blocks"]
-            result = {
-                "task_id": task_id,
-                "mean_acceptance_length": mean_accept,
-                "num_complete_blocks": num_blocks,
-                "num_incomplete_blocks": stats["num_incomplete_blocks"],
-                "per_position_accuracy": stats.get("per_position_accuracy", []),
-            }
-        except Exception as exc:
-            result = {
-                "task_id": task_id,
-                "mean_acceptance_length": None,
-                "num_complete_blocks": 0,
-                "num_incomplete_blocks": 0,
-                "error": str(exc),
-            }
-        per_problem.append(result)
-
-    overall_simple, overall_weighted = aggregate_stats(per_problem)
-    valid_count = sum(
-        1 for r in per_problem if r.get("mean_acceptance_length") is not None
+        weight_dtype = _DTYPES[dtype]
+    problems = load_problems(
+        benchmark,
+        humaneval_path,
+        gsm8k_path=gsm8k_path,
+        math500_path=math500_path,
+        mbpp_path=mbpp_path,
+        universal_prefix=universal_prefix,
     )
-    per_pos = [
-        r["per_position_accuracy"]
-        for r in per_problem
-        if r.get("per_position_accuracy")
-    ]
-    per_pos_avg = torch.tensor(per_pos).mean(dim=0).tolist() if per_pos else None
-
-    timestamp = timestamp or datetime.now().strftime("%y%m%d%H%M%S")
-    npu_suffix = f"_npu{npu_id}" if npu_id is not None else ""
-    log_file = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        f"{timestamp}_acceptance_lengths{npu_suffix}.jsonl",
+    if max_problems is not None:
+        problems = problems[:max_problems]
+    return run_check(
+        draft_path,
+        target_path,
+        _shard(problems, npu_id, num_npus),
+        devices=devices,
+        dtype=weight_dtype,
+        out_dir=out_dir,
+        timestamp=timestamp,
+        npu_suffix=f"_npu{npu_id}" if npu_id is not None else "",
+        options=Options(
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+        ),
+        tkv_source=tkv_source,
+        attention=attention,
+        quantize=quantize,
+        use_chat_template=use_chat_template,
+        include_incomplete=include_incomplete_blocks,
+        check_lossless=check_lossless,
+        trust_remote_code=trust_remote_code,
     )
-    with open(log_file, "w", encoding="utf-8") as f:
-        for entry in per_problem:
-            f.write(json.dumps(entry) + "\n")
-
-    print(f"Wrote per-NPU results to {log_file}")
-    return {
-        "per_problem": per_problem,
-        "overall_simple": overall_simple,
-        "overall_weighted": overall_weighted,
-        "valid_count": valid_count,
-        "total_problems": len(problems),
-        "log_file": log_file,
-        "per_position_accuracy": per_pos_avg,
-    }
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--draft-path", required=True)
-    parser.add_argument("--target-path", required=True)
-    parser.add_argument(
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add = parser.add_argument
+    add("--draft-path", required=True)
+    add("--target-path", required=True)
+    add(
         "--humaneval-path",
         default=os.path.join(_SCRIPT_DIR, "human-eval-v2-20210705.jsonl"),
     )
-    parser.add_argument(
+    add(
         "--gsm8k-path",
         default=os.path.join(_SCRIPT_DIR, "gsm8k_test.jsonl"),
     )
-    parser.add_argument(
+    add(
         "--math500-path",
         default=os.path.join(_SCRIPT_DIR, "math500-test.jsonl"),
     )
-    parser.add_argument(
+    add(
         "--mbpp-path",
         default=os.path.join(_SCRIPT_DIR, "sanitized-mbpp.json"),
     )
-    parser.add_argument("--benchmark", default="humaneval", choices=["humaneval", "gsm8k", "math500", "mbpp"])
-    parser.add_argument("--max-new-tokens", type=int, default=1024)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--use-chat-template", action="store_true", default=True)
-    parser.add_argument("--no-use-chat-template", action="store_false", dest="use_chat_template")
-    parser.add_argument("--universal-prefix", default="")
-    parser.add_argument("--include-incomplete-blocks", action="store_true")
-    parser.add_argument("--npu-id", type=int, default=None)
-    parser.add_argument("--num-npus", type=int, default=None)
-    parser.add_argument("--timestamp", default=None)
-    parser.add_argument("--quantize", choices=["w8a8", "w4a4", "mixed"], default=None)
-    args = parser.parse_args(argv)
-
-    if args.num_npus and args.num_npus > 1 and args.npu_id is None:
-        timestamp = datetime.now().strftime("%y%m%d%H%M%S")
-        procs = []
-        for i in range(args.num_npus):
-            cmd = [sys.executable, __file__]
-            cmd += ["--draft-path", args.draft_path, "--target-path", args.target_path]
-            cmd += ["--humaneval-path", args.humaneval_path]
-            cmd += ["--benchmark", args.benchmark, "--npu-id", str(i), "--num-npus", str(args.num_npus), "--timestamp", timestamp]
-            if args.gsm8k_path:
-                cmd += ["--gsm8k-path", args.gsm8k_path]
-            if args.math500_path:
-                cmd += ["--math500-path", args.math500_path]
-            if args.mbpp_path:
-                cmd += ["--mbpp-path", args.mbpp_path]
-            if args.quantize:
-                cmd += ["--quantize", args.quantize]
-            cmd += ["--max-new-tokens", str(args.max_new_tokens)]
-            cmd += ["--temperature", str(args.temperature)]
-            if args.universal_prefix:
-                cmd += ["--universal-prefix", args.universal_prefix]
-            if args.use_chat_template:
-                cmd.append("--use-chat-template")
-            else:
-                cmd.append("--no-use-chat-template")
-            if args.include_incomplete_blocks:
-                cmd.append("--include-incomplete-blocks")
-            procs.append(subprocess.Popen(cmd))
-        for proc in procs:
-            proc.wait()
-        return 0
-
-    run_acceptance_check(
-        draft_path=args.draft_path,
-        target_path=args.target_path,
-        humaneval_path=args.humaneval_path,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        use_chat_template=args.use_chat_template,
-        universal_prefix=args.universal_prefix,
-        include_incomplete_blocks=args.include_incomplete_blocks,
-        npu_id=args.npu_id,
-        num_npus=args.num_npus,
-        timestamp=args.timestamp,
-        quantize=args.quantize,
-        benchmark=args.benchmark,
-        gsm8k_path=args.gsm8k_path,
-        math500_path=args.math500_path,
-        mbpp_path=args.mbpp_path,
+    add(
+        "--benchmark",
+        default="humaneval",
+        choices=["humaneval", "gsm8k", "math500", "mbpp"],
     )
-    return 0
+    add("--max-problems", type=int, default=None, help="stop after this many problems")
+    add("--max-new-tokens", type=int, default=1024)
+    add("--temperature", type=float, default=0.0)
+    add("--top-k", type=int, default=0, help="target top-k at T>0; 0 leaves it off")
+    add("--top-p", type=float, default=1.0, help="target top-p at T>0")
+    add("--seed", type=int, default=None)
+    add("--use-chat-template", action="store_true", default=True)
+    add(
+        "--no-use-chat-template",
+        action="store_false",
+        dest="use_chat_template",
+    )
+    add("--universal-prefix", default="")
+    add("--include-incomplete-blocks", action="store_true")
+    add(
+        "--npu-id",
+        type=int,
+        default=None,
+        help="this shard's NPU, once the problems are split over NPUs",
+    )
+    add(
+        "--num-npus",
+        type=int,
+        default=None,
+        help="split the problems over this many NPUs, one process each",
+    )
+    add(
+        "--target-devices",
+        default=None,
+        help="comma-separated devices the target is spread over, e.g. npu:0,npu:1",
+    )
+    add(
+        "--tkv-source",
+        default="cache",
+        choices=["cache", "taps"],
+        help="where a tkv draft reads the context K/V: the target's real cache "
+        "(serving) or the taps it was trained on",
+    )
+    add("--attention", default="sdpa", choices=["sdpa", "eager"])
+    add(
+        "--dtype",
+        default=None,
+        choices=sorted(_DTYPES),
+        help="default bfloat16 off CPU, float32 on it",
+    )
+    add(
+        "--check-lossless",
+        type=int,
+        default=4,
+        help="compare the first 16 generated tokens of this many problems with "
+        "plain greedy; 0 disables",
+    )
+    add("--out-dir", default=_OUT_DIR)
+    add("--timestamp", default=None)
+    add(
+        "--quantize",
+        choices=["w8a8", "w4a4", "mixed"],
+        default=None,
+        help="NPU quantization of the draft",
+    )
+    add("--trust-remote-code", action="store_true", default=True)
+    add(
+        "--no-trust-remote-code",
+        action="store_false",
+        dest="trust_remote_code",
+    )
+    return parser
+
+
+def _launch(argv, num_npus, timestamp) -> int:
+    env = dict(os.environ)
+    root = os.path.dirname(_SCRIPT_DIR)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{root}{os.pathsep}{pythonpath}" if pythonpath else root
+    children = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                __file__,
+                *argv,
+                "--npu-id",
+                str(index),
+                "--num-npus",
+                str(num_npus),
+                "--timestamp",
+                timestamp,
+            ],
+            env=env,
+        )
+        for index in range(num_npus)
+    ]
+    codes = [child.wait() for child in children]
+    return 0 if not any(codes) else 1
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.num_npus and args.num_npus > 1 and args.npu_id is None:
+        if args.target_devices:
+            parser.error(
+                "--target-devices spreads one target over several devices; it "
+                "cannot be combined with --num-npus, which runs one target per NPU"
+            )
+        return _launch(
+            argv,
+            args.num_npus,
+            args.timestamp or datetime.now().strftime("%y%m%d%H%M%S"),
+        )
+    summary = run_acceptance_check(**vars(args))
+    return 0 if summary["ok"] else 1
 
 
 if __name__ == "__main__":
