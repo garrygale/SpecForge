@@ -299,7 +299,9 @@ def analyze(name, captured, captured_ids, tokens, target, draft):
     # The noise runs replace the target's cache; ``cache`` above is the clean one.
     noise = torch.stack(
         [
-            torch.nn.functional.cosine_similarity(theirs, flat(state), dim=1)
+            torch.nn.functional.cosine_similarity(
+                theirs, flat(state.to(theirs.device)), dim=1
+            )
             for state in _noisy(target, tokens, taps)
         ]
     )
