@@ -55,8 +55,14 @@ def first(error):
     return f"{type(error).__name__}: {str(error).splitlines()[0][:70]}"
 
 
+def describe(error):
+    """An error for the table: its type, then the whole message minus torch's list of backends (an op says which schema it wanted)."""
+    lines = [line for line in (str(error).splitlines() or [""]) if "registered at" not in line]
+    return "\n".join([f"{type(error).__name__}: {lines[0]}"] + ["      " + line for line in lines[1:]])
+
+
 def inventory():
-    """The NPU ops of interest with their schema; returns them by name."""
+    """The NPU ops of interest, each with the schema of its overloads; returns them by name."""
     import transformers
 
     print(f"torch {torch.__version__}, transformers {transformers.__version__}")
@@ -68,12 +74,13 @@ def inventory():
         print("torch_npu: not installed")
     ops = {}
     for name in torch._C._dispatch_get_all_op_names():
-        short = name.split("::")[-1]
-        if name.startswith("npu::") and OPS.search(short):
-            op = getattr(torch.ops.npu, short)
-            ops[short] = getattr(op, "default", None) or op
-    for short, op in ops.items():
-        print(" ", getattr(op, "_schema", None) or op)
+        namespace, _, overload = name.partition("::")
+        short = overload.split(".")[0]  # one name per overload: npu::npu_grouped_matmul.List
+        if namespace == "npu" and OPS.search(short):
+            ops.setdefault(short, getattr(torch.ops.npu, short))
+    for packet in ops.values():
+        for overload in packet.overloads():
+            print(" ", getattr(packet, overload)._schema)
     if not ops:
         print("  no npu:: op matches", OPS.pattern)
     for module in ("sgl_kernel_npu", "triton_ascend"):
@@ -289,7 +296,7 @@ def core_recurrent(op, packed, sigmoid, flip, accepted=None):
         inter = torch.empty(flat, heads, dim, dim, dtype=rec.dtype, device=rec.device)
         taken = lengths if accepted is None else torch.full_like(lengths, accepted)
         out = op(
-            torch.cat([query, key, value], -1),
+            torch.cat([query.flatten(2), key.flatten(2), value.flatten(2)], -1),
             state,
             beta=beta,
             scale=dim**-0.5,
@@ -347,7 +354,7 @@ def settle(layer, chunks, ref, candidates):
         try:
             out, _, rec, _ = plug.step(chunks[1])
         except Exception as error:
-            failures.append(f"{convention}: {first(error)}")
+            failures.append(f"{convention}: {describe(error)}")
             continue
         on, state = gap(out, ref[1][0]), gap(rec, ref[1][2])
         if max(on, state) < TOLERANCE:
@@ -402,7 +409,7 @@ def gdn(args, ops, device, dtype, sync):
             plug.core = step
             post = milliseconds(lambda: plug.step(chunks[1]), sync, args.reps)
         except Exception as error:
-            print(f"  {name:<52} {first(error)}")
+            print(f"  {name:<52} {describe(error)}")
             rows[name] = None
             return None
         ok = max(out, conv, rec) < TOLERANCE and (per is None or per < TOLERANCE)
@@ -569,7 +576,7 @@ def moe(args, ops, device, dtype, sync):
                 for case in cases
             ]
         except Exception as error:
-            print(f"  {name:<52} {first(error)}")
+            print(f"  {name:<52} {describe(error)}")
             rows[name] = None
             continue
         ok = max(gaps) < TOLERANCE
@@ -584,10 +591,15 @@ def moe(args, ops, device, dtype, sync):
 # ---- verdict -----------------------------------------------------------------------------------
 
 
-def fastest(rows, key):
-    """The accepted NPU path with the lowest ``key``; the torch baselines do not count."""
-    ok = [(key(row), name) for name, row in rows.items() if row and row["ok"] and not name.startswith(BASELINES)]
-    return min(ok)[1] if ok else None
+def fastest(rows, key, prefer=None):
+    """The accepted NPU path with the lowest ``key``; the torch baselines do not count.
+
+    ``prefer`` is a predicate the accepted paths are ranked by first: the step path that hands out
+    the state after every token wins even if another is faster per call, since it removes the
+    replay forward.
+    """
+    ok = [(not (prefer and prefer(row)), key(row), name) for name, row in rows.items() if row and row["ok"] and not name.startswith(BASELINES)]
+    return min(ok)[2] if ok else None
 
 
 def main(argv=None):
@@ -622,7 +634,7 @@ def main(argv=None):
         print("SELFTEST OK: the harness reproduces the stock layer" if len(good) == 2 else "SELFTEST FAILED: see the rows above")
         return 0 if len(good) == 2 else 1
     prefill = fastest(linear["rows"], lambda row: row["pre"])
-    step = fastest(linear["rows"], lambda row: row["post"])
+    step = fastest(linear["rows"], lambda row: row["post"], prefer=lambda row: row["per"] is not None)
     expert = fastest(experts["rows"], lambda row: row["ms"][1])
     if prefill:
         print(f"gdn prefill: {prefill}, {linear['stock'][0]:.2f} -> {linear['rows'][prefill]['pre']:.2f} ms per layer")
