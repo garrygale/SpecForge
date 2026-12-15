@@ -16,6 +16,11 @@ loop apart from ``DFlashDraftModel.spec_generate``:
 A tkv draft reads the target's own cache either straight from it (``cache``,
 what serving hands over) or rebuilt from the taps (``taps``, the training
 path); the two are compared on the first prompt.
+
+Two torch paths of the target are slow enough to dominate a run on the NPU:
+HF's loop over the MoE experts, and its chunked delta rule on the short
+chunks of a verify step. ``accelerate`` swaps in batched forms at start-up,
+each kept only where it matches the stock layer on the device.
 """
 
 from __future__ import annotations
@@ -26,7 +31,8 @@ import os
 import sys
 import time
 import traceback
-from dataclasses import dataclass
+import types
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
 
@@ -52,6 +58,9 @@ CANARY_TOKENS = 16
 CANARY_EARLY = 4
 PARITY_TOLERANCE = 0.25
 STATE_NAMES = ("conv_states", "recurrent_states")
+RECURRENT_LIMIT = 16  # a chunk this short runs the recurrence token by token
+FAST_TOLERANCE = 0.05  # a fast path must sit this close to the stock layer
+PHASES = ("prefill", "draft", "verify", "replay", "canary")
 _FAST_PATH = (
     "causal_conv1d_fn",
     "causal_conv1d_update",
@@ -292,6 +301,200 @@ def place_layers(model, devices) -> torch.device:
     return home
 
 
+# ---------------------------------------------------------------- fast path
+
+
+def _bmm_experts(self, hidden_states, top_k_index, top_k_weights):
+    """Every expert as one batched matmul over its own tokens, instead of a loop per expert."""
+    top_k = top_k_index.shape[1]
+    flat = top_k_index.reshape(-1)
+    order = torch.argsort(flat)
+    experts = flat[order]
+    counts = torch.nn.functional.one_hot(flat, self.gate_up_proj.shape[0]).sum(0)
+    first = torch.cumsum(counts, 0) - counts
+    slot = torch.arange(len(flat), device=flat.device) - first[experts]
+    padded = hidden_states.new_zeros(
+        self.gate_up_proj.shape[0], int(counts.max()), hidden_states.shape[1]
+    )
+    padded[experts, slot] = hidden_states[order // top_k]
+    gate, up = torch.bmm(padded, self.gate_up_proj.transpose(1, 2)).chunk(2, dim=-1)
+    out = torch.bmm(self.act_fn(gate) * up, self.down_proj.transpose(1, 2))
+    pairs = out[experts, slot] * top_k_weights.reshape(-1)[order, None]
+    return (
+        pairs[torch.argsort(order)]
+        .view(hidden_states.shape[0], top_k, -1)
+        .sum(1)
+        .to(hidden_states.dtype)
+    )
+
+
+def _recurrent_short_chunks(chunked, recurrent):
+    """A chunk of at most ``RECURRENT_LIMIT`` tokens through the token-by-token recurrence.
+
+    The chunked kernel costs about a thousand operators whatever the length (a
+    loop over the rows of every 64-token chunk); the recurrence costs about a
+    dozen per token, and a verify chunk is a handful of tokens.
+    """
+
+    def rule(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        initial_state=None,
+        output_final_state=False,
+        **rest,
+    ):
+        if query.shape[1] > RECURRENT_LIMIT:
+            return chunked(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                **rest,
+            )
+        return recurrent(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel=rest.get("use_qk_l2norm_in_kernel", False),
+        )
+
+    return rule
+
+
+def _fast_layers(model):
+    """The GDN layers and the MoE experts, told by what they carry."""
+    gdn, experts = [], []
+    for module in model.modules():
+        if hasattr(module, "in_proj_qkv") and callable(
+            getattr(module, "chunk_gated_delta_rule", None)
+        ):
+            gdn.append(module)
+        gate_up = getattr(module, "gate_up_proj", None)
+        down = getattr(module, "down_proj", None)
+        if (
+            torch.is_tensor(gate_up)
+            and torch.is_tensor(down)
+            and gate_up.dim() == 3
+            and callable(getattr(module, "act_fn", None))
+        ):
+            experts.append(module)
+    return gdn, experts
+
+
+def _relative(mine, theirs):
+    mine, theirs = mine.float().flatten(), theirs.float().flatten()
+    return float((mine - theirs).norm() / theirs.norm().clamp(min=1e-6))
+
+
+def _check_gdn(layer, config, recurrent):
+    """The stock layer against the recurrence on a short chunk that follows a prefill."""
+    weight = layer.in_proj_qkv.weight
+    generator = torch.Generator().manual_seed(0)
+    prefill = torch.randn(1, 40, weight.shape[1], generator=generator).to(weight)
+    chunk = torch.randn(1, 8, weight.shape[1], generator=generator).to(weight)
+    outputs, states = [], []
+    for fast in (False, True):
+        saved = layer.chunk_gated_delta_rule
+        if fast:
+            layer.chunk_gated_delta_rule = _recurrent_short_chunks(saved, recurrent)
+        try:
+            cache = DynamicCache(config=config)
+            layer(prefill, cache_params=cache)
+            outputs.append(layer(chunk, cache_params=cache))
+        finally:
+            layer.chunk_gated_delta_rule = saved
+        states.append(cache.layers[layer.layer_idx].recurrent_states)
+    return max(_relative(outputs[1], outputs[0]), _relative(states[1], states[0]))
+
+
+def _check_experts(module, top_k):
+    weight = module.gate_up_proj
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(8, weight.shape[2], generator=generator).to(weight)
+    scores = torch.randn(8, weight.shape[0], generator=generator).to(weight.device)
+    routing, index = scores.float().softmax(-1).topk(min(top_k, weight.shape[0]), -1)
+    routing = (routing / routing.sum(-1, keepdim=True)).to(hidden)
+    index = index.to(hidden.device)
+    saved = module.forward
+    module.forward = types.MethodType(_bmm_experts, module)
+    try:
+        mine = module(hidden, index, routing)
+    finally:
+        module.forward = saved
+    return _relative(mine, module(hidden, index, routing))
+
+
+def _settled(check):
+    """Run a fast-path check; an exception counts as a mismatch and keeps its reason."""
+    try:
+        return check()
+    except Exception as error:
+        return f"{type(error).__name__}: {error}"
+
+
+def accelerate(model, config):
+    """Switch the target's GDN layers and MoE experts onto the torch fast paths.
+
+    Each path is kept only when it matches the stock layer on this device, on
+    one layer of its kind; a quantized checkpoint whose expert weights are no
+    longer plain stays on the stock path. Returns ``{kind: (layers on, gap)}``.
+    """
+    gdn, experts = _fast_layers(model)
+    recurrent = (
+        getattr(
+            sys.modules[type(gdn[0]).__module__],
+            "torch_recurrent_gated_delta_rule",
+            None,
+        )
+        if gdn
+        else None
+    )
+    report = {}
+    if gdn and recurrent is not None:
+        gap = _settled(lambda: _check_gdn(gdn[0], config, recurrent))
+        on = isinstance(gap, float) and gap <= FAST_TOLERANCE
+        if on:
+            for layer in gdn:
+                layer.chunk_gated_delta_rule = _recurrent_short_chunks(
+                    layer.chunk_gated_delta_rule, recurrent
+                )
+        report["gdn"] = (len(gdn) if on else 0, gap)
+    if experts:
+        gap = _settled(
+            lambda: _check_experts(
+                experts[0], getattr(config, "num_experts_per_tok", 8)
+            )
+        )
+        on = isinstance(gap, float) and gap <= FAST_TOLERANCE
+        if on:
+            for module in experts:
+                module.forward = types.MethodType(_bmm_experts, module)
+        report["moe"] = (len(experts) if on else 0, gap)
+    return report
+
+
+def _fast_line(report):
+    if report is None:
+        return "off"
+    names = {"gdn": "recurrent GDN chunks", "moe": "batched MoE"}
+    parts = []
+    for kind, (count, gap) in report.items():
+        shown = gap if isinstance(gap, str) else f"{gap:.4f}"
+        state = f"on {count} layers" if count else "kept the stock path"
+        parts.append(f"{names[kind]} {state} (gap {shown})")
+    return "; ".join(parts) if parts else "nothing to switch"
+
+
 class Target:
     """The target's text tower, run one chunk at a time over its own cache."""
 
@@ -305,7 +508,12 @@ class Target:
     def reset(self) -> None:
         self.cache = DynamicCache(config=self.stack.config)
 
-    def run(self, tokens: list[int], start: int):
+    def run(
+        self,
+        tokens: list[int],
+        start: int,
+        output_hidden_states: bool = True,
+    ):
         """Forward ``tokens`` as positions ``start ...`` and return the model output."""
         chunk = torch.tensor([tokens], dtype=torch.long, device=self.home)
         positions = torch.arange(start, start + len(tokens), device=self.home)[None]
@@ -314,7 +522,7 @@ class Target:
             position_ids=positions,
             past_key_values=self.cache,
             use_cache=True,
-            output_hidden_states=True,
+            output_hidden_states=output_hidden_states,
         )
 
     def logits(self, out, last_only: bool = False) -> torch.Tensor:
@@ -348,10 +556,17 @@ class Target:
 def plain_greedy(target: Target, prompt: list[int], count: int) -> list[int]:
     """Token-by-token greedy decoding: the reference the loop must reproduce at T=0."""
     target.reset()
-    tokens = [int(target.logits(target.run(prompt, 0), last_only=True).argmax())]
+    tokens = [
+        int(
+            target.logits(
+                target.run(prompt, 0, output_hidden_states=False),
+                last_only=True,
+            ).argmax()
+        )
+    ]
     while len(tokens) < count:
         start = len(prompt) + len(tokens) - 1
-        out = target.run(tokens[-1:], start)
+        out = target.run(tokens[-1:], start, output_hidden_states=False)
         tokens.append(int(target.logits(out, last_only=True).argmax()))
     return tokens
 
@@ -364,6 +579,7 @@ class _KVChunks:
 
     device: torch.device
     dtype: torch.dtype
+    needs_hidden_states = False
 
     def reset(self) -> None:
         self.keys, self.values = [], []
@@ -408,6 +624,8 @@ class _CachedKV(_KVChunks):
 
 class _TappedKV(_KVChunks):
     """Context K/V rebuilt from the taps: the frozen projections, the training path."""
+
+    needs_hidden_states = True
 
     def __init__(self, draft, target: Target):
         stack = target.stack
@@ -486,8 +704,10 @@ class Context:
         self.draft, self.target = draft, target
         self.home = target.home
         self.tkv = bool(getattr(draft, "tkv", False))
+        self.last_hidden_needed = getattr(draft, "mtp_fusion", None) is not None
         self.width = len(draft.target_layer_ids) * draft.target_hidden_size
         self.taps = []
+        self.last_hidden = []
         self.length = 0
         self.parity = None
         if self.tkv:
@@ -500,12 +720,25 @@ class Context:
 
     def reset(self) -> None:
         self.taps = []
+        self.last_hidden = []
         self.length = 0
         if hasattr(self, "kv"):
             self.kv.reset()
 
+    def needs_target_hidden_states(self) -> bool:
+        """Whether the next target forward must materialize every layer's states."""
+
+        if not self.tkv:
+            return True
+        if getattr(self, "audit", None) is not None:
+            return True
+        return bool(getattr(self.kv, "needs_hidden_states", False))
+
     def extend(self, out, chunk_start: int, lo: int, hi: int) -> None:
         """Commit positions ``lo:hi`` of a forward that began at ``chunk_start``."""
+        rows = slice(lo - chunk_start, hi - chunk_start)
+        if self.last_hidden_needed:
+            self.last_hidden.append(out.last_hidden_state[:, rows].to(self.home))
         if self.tkv:
             self.kv.extend(out, chunk_start, lo, hi)
             if getattr(self, "audit", None) is not None and lo == 0:
@@ -513,7 +746,6 @@ class Context:
                 self.parity = _discrepancy(self.kv.joined(), self.audit.joined())
                 self.audit = None
         else:
-            rows = slice(lo - chunk_start, hi - chunk_start)
             self.taps.append(
                 self.target.states(out, self.draft.target_layer_ids, rows).flatten(2)
             )
@@ -529,6 +761,13 @@ class Context:
             )
         taps = torch.cat(self.taps, dim=1)
         return torch.cat([taps, torch.zeros_like(taps[:, :1])], dim=1)
+
+    def get_last_hidden(self, start: int) -> torch.Tensor:
+        """Wrapper ``target_last_hidden_states`` for an anchor at ``start``."""
+        if not self.last_hidden_needed:
+            raise ValueError("this draft does not use mtp_fusion")
+        hidden = torch.cat(self.last_hidden, dim=1)
+        return torch.cat([hidden, torch.zeros_like(hidden[:, :1])], dim=1)
 
 
 # ---------------------------------------------------------------- draft
@@ -571,6 +810,11 @@ class Draft:
         """
         rows = torch.tensor([ids], dtype=torch.long, device=self.home)
         anchor = torch.full((1, 1), start, dtype=torch.int64, device=self.home)
+        draft_kwargs = {}
+        if self.context.last_hidden_needed:
+            draft_kwargs["target_last_hidden_states"] = self.context.get_last_hidden(
+                start
+            )
         _, _, hidden = self.wrapper._forward_draft_blocks(
             rows,
             self.context.get(start),
@@ -578,6 +822,7 @@ class Draft:
             max_valid_anchors=1,
             anchor_positions=anchor,
             block_keep_mask=torch.ones((1, 1), dtype=torch.bool, device=self.home),
+            **draft_kwargs,
         )
         if not self.domino:
             if options.temperature >= GREEDY:
@@ -632,6 +877,19 @@ class Result:
     complete: list
     position_ok: list
     position_total: list
+    seconds: dict = field(default_factory=dict)
+
+
+def _ticker(device):
+    """Wall clock that waits for ``device`` first, so a device that runs ahead is attributed right."""
+    synchronize = getattr(torch.get_device_module(device.type), "synchronize", None)
+
+    def now():
+        if synchronize is not None:
+            synchronize()
+        return time.perf_counter()
+
+    return now
 
 
 def _leading_true(flags) -> int:
@@ -714,9 +972,19 @@ def generate(
     if options.seed is not None:
         torch.manual_seed(options.seed)
     max_length = len(prompt) + options.max_new_tokens
+    now = _ticker(target.home)
+    result = Result([], [], [], [0] * draft.num_proposals, [0] * draft.num_proposals)
+    clock = result.seconds
+    for phase in PHASES:
+        clock[phase] = 0.0
     target.reset()
     context.reset()
-    out = target.run(prompt, 0)
+    began = now()
+    out = target.run(
+        prompt,
+        0,
+        output_hidden_states=context.needs_target_hidden_states(),
+    )
     last = target.logits(out, last_only=True)
     nxt = (
         int(last.argmax())
@@ -724,22 +992,37 @@ def generate(
         else _draw(_probs(last, options)[0], generator)
     )
     context.extend(out, 0, 0, len(prompt))
+    clock["prefill"] = now() - began
 
-    result = Result([], [], [], [0] * draft.num_proposals, [0] * draft.num_proposals)
     ids, start = list(prompt), len(prompt)
     while start < max_length:
         result.complete.append(
             is_complete_block(start, draft.num_proposals + 1, max_length)
         )
+        began = now()
         proposals, draft_probs = propose(ids + [nxt], start, options)
+        clock["draft"] += now() - began
         snapshot = target.snapshot()
-        out = target.run([nxt] + proposals, start)
+        needs_hidden = context.needs_target_hidden_states()
+        began = now()
+        out = target.run(
+            [nxt] + proposals,
+            start,
+            output_hidden_states=needs_hidden,
+        )
         accepted, bonus, matched = _verify(
             proposals, target.logits(out), draft_probs, options, generator
         )
+        clock["verify"] += now() - began
         if accepted < len(proposals):
+            began = now()
             target.rollback(start, snapshot)
-            out = target.run([nxt] + proposals[:accepted], start)
+            out = target.run(
+                [nxt] + proposals[:accepted],
+                start,
+                output_hidden_states=needs_hidden,
+            )
+            clock["replay"] += now() - began
         fresh = [nxt] + proposals[:accepted]
         context.extend(out, start, start, start + len(fresh))
         start += len(fresh)
@@ -793,13 +1076,26 @@ def _first_divergence(mine, reference) -> Optional[int]:
     return None
 
 
-def encode(tokenizer, prompt: str, use_chat_template: bool = True) -> list[int]:
+def encode(
+    tokenizer,
+    prompt: str,
+    use_chat_template: bool = True,
+    enable_thinking: bool = True,
+) -> list[int]:
+    """Render one user turn as the target's chat conversation.
+
+    Training's ``qwen3.5`` template is thinking-on; forcing the empty
+    ``<think></think>`` branch here would evaluate the draft on a prompt format
+    it was never trained for. Pass ``--no-enable-thinking`` only when the
+    training recipe used a non-thinking template.
+    """
+
     if use_chat_template:
         text = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             tokenize=False,
             add_generation_prompt=True,
-            enable_thinking=False,
+            enable_thinking=enable_thinking,
         )
         return tokenizer(text, add_special_tokens=False).input_ids
     return tokenizer.encode(prompt)
@@ -813,6 +1109,7 @@ def evaluate(
     *,
     stop_token_ids=(),
     use_chat_template: bool = True,
+    enable_thinking: bool = True,
     include_incomplete: bool = False,
     check_lossless: int = 4,
     propose: Optional[Callable] = None,
@@ -825,11 +1122,20 @@ def evaluate(
         began = time.time()
         record = {"task_id": problem["task_id"], "lossless_first_divergence": None}
         try:
-            prompt = encode(tokenizer, problem["prompt"], use_chat_template)
+            prompt = encode(
+                tokenizer,
+                problem["prompt"],
+                use_chat_template,
+                enable_thinking,
+            )
             result = generate(draft, prompt, stop_token_ids, options, propose=propose)
             record.update(summarize(result, include_incomplete))
+            record["seconds"] = result.seconds
             if options.temperature < GREEDY and index < check_lossless:
+                now = _ticker(draft.target.home)
+                began = now()
                 reference = plain_greedy(draft.target, prompt, CANARY_TOKENS)
+                result.seconds["canary"] = now() - began
                 record["lossless_first_divergence"] = _first_divergence(
                     result.generated, reference
                 )
@@ -933,6 +1239,8 @@ def build(
     quantize: Optional[str] = None,
     trust_remote_code: bool = False,
     tokenizer=None,
+    fast_path: bool = True,
+    log=print,
 ) -> Draft:
     """Load the target over ``devices``, the draft where the head lives."""
     devices = [torch.device(device) for device in devices]
@@ -946,6 +1254,8 @@ def build(
     place_layers(model, devices)
     target = Target(model)
     check_quantized(model)
+    switched = accelerate(model, target.stack.config) if fast_path else None
+    log(f"fast path: {_fast_line(switched)}")
     draft = AutoDraftModel.from_pretrained(
         draft_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
@@ -995,9 +1305,11 @@ def run_check(
     attention: str = "sdpa",
     quantize: Optional[str] = None,
     use_chat_template: bool = True,
+    enable_thinking: bool = True,
     include_incomplete: bool = False,
     check_lossless: int = 4,
     trust_remote_code: bool = False,
+    fast_path: bool = True,
     log=print,
 ) -> dict[str, Any]:
     """Evaluate ``problems`` and write their records as JSONL under ``out_dir``.
@@ -1021,12 +1333,21 @@ def run_check(
         quantize=quantize,
         trust_remote_code=trust_remote_code,
         tokenizer=tokenizer,
+        fast_path=fast_path,
+        log=log,
     )
     log(
         f"target over {', '.join(str(d) for d in devices)}, draft on {draft.home}: "
         f"block_size={draft.block_size}, {draft.num_proposals} proposals per step, "
         f"T={options.temperature}"
     )
+    if use_chat_template:
+        log(
+            "prompt format: target tokenizer's built-in chat template, "
+            f"thinking={'on' if enable_thinking else 'off'}"
+        )
+    else:
+        log("prompt format: raw completion (chat template off)")
     stops = [
         t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None
     ]
@@ -1037,6 +1358,7 @@ def run_check(
         options,
         stop_token_ids=stops,
         use_chat_template=use_chat_template,
+        enable_thinking=enable_thinking,
         include_incomplete=include_incomplete,
         check_lossless=check_lossless,
         log=log,
@@ -1064,6 +1386,16 @@ def run_check(
 
     simple, weighted = aggregate_stats(records)
     per_position = _mean_per_position(records)
+    spent = {}
+    for record in records:
+        for phase, seconds in (record.get("seconds") or {}).items():
+            spent[phase] = spent.get(phase, 0.0) + seconds
+    log(
+        "time: "
+        + ", ".join(
+            f"{phase} {spent[phase]:.0f}s" for phase in PHASES if phase in spent
+        )
+    )
     log(
         f"{len(records)} problems, mean acceptance length {simple} simple, "
         f"{weighted} weighted over complete blocks"

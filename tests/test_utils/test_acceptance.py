@@ -420,5 +420,91 @@ class CommandLineTest(unittest.TestCase):
             self.assertIn(self.problems, command)  # every flag is forwarded
 
 
+class PromptFormatTest(unittest.TestCase):
+    class _Tokenizer:
+        def __init__(self):
+            self.kwargs = None
+
+        def apply_chat_template(self, messages, **kwargs):
+            self.kwargs = kwargs
+            return "w5"
+
+        def __call__(self, text, add_special_tokens=False):
+            return SimpleNamespace(input_ids=[5, 9])
+
+    def test_thinking_reaches_the_target_chat_template(self):
+        tokenizer = self._Tokenizer()
+        acceptance.encode(tokenizer, "prompt", enable_thinking=True)
+        self.assertTrue(tokenizer.kwargs["enable_thinking"])
+        self.assertTrue(tokenizer.kwargs["add_generation_prompt"])
+        acceptance.encode(tokenizer, "prompt", enable_thinking=False)
+        self.assertFalse(tokenizer.kwargs["enable_thinking"])
+
+    def test_cli_defaults_to_chat_template_and_thinking(self):
+        from inference.check_acceptance import _parser
+
+        args = _parser().parse_args(["--draft-path", "d", "--target-path", "t"])
+        self.assertTrue(args.use_chat_template)
+        self.assertTrue(args.enable_thinking)
+        args = _parser().parse_args(
+            [
+                "--draft-path",
+                "d",
+                "--target-path",
+                "t",
+                "--no-enable-thinking",
+            ]
+        )
+        self.assertFalse(args.enable_thinking)
+
+
+class FastPathTest(unittest.TestCase):
+    """The torch fast paths against the stock layers they replace."""
+
+    @classmethod
+    def setUpClass(cls):
+        torch.manual_seed(5)
+
+    def logits(self, model, tokens):
+        target = Target(model)
+        out = target.run(tokens, 0)
+        return target.logits(out), out.last_hidden_state
+
+    def test_both_paths_are_kept_and_reproduce_the_stock_target(self):
+        model = build_target()
+        tokens = PROMPT + [7, 2]
+        stock, hidden = self.logits(model, tokens)
+        switched = acceptance.accelerate(model, Target(model).stack.config)
+        for kind in ("gdn", "moe"):
+            layers, gap = switched[kind]
+            self.assertGreater(layers, 0)
+            self.assertLessEqual(gap, acceptance.FAST_TOLERANCE)
+        fast, fast_hidden = self.logits(model, tokens)
+        torch.testing.assert_close(fast, stock, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(fast_hidden, hidden, atol=1e-4, rtol=1e-4)
+
+    def test_the_loop_on_the_fast_target_still_commits_plain_greedy(self):
+        model = build_target()
+        stock = plain_greedy(Target(model), PROMPT, 30)
+        acceptance.accelerate(model, Target(model).stack.config)
+        loop = evaluator(build_base(), model)
+        result = generate(loop, PROMPT, [], Options(max_new_tokens=30))
+        self.assertEqual(result.generated, stock)
+        self.assertEqual(sorted(result.seconds), sorted(acceptance.PHASES))
+        self.assertGreater(result.seconds["prefill"], 0.0)
+
+    def test_a_fast_path_that_disagrees_is_not_kept(self):
+        model = build_target()
+        tokens = PROMPT + [7, 2]
+        stock, _ = self.logits(model, tokens)
+        broken = lambda self, hidden, index, weights: torch.zeros_like(hidden)
+        with mock.patch.object(acceptance, "_bmm_experts", broken):
+            switched = acceptance.accelerate(model, Target(model).stack.config)
+        self.assertEqual(switched["moe"][0], 0)
+        self.assertGreater(switched["moe"][1], acceptance.FAST_TOLERANCE)
+        after, _ = self.logits(model, tokens)
+        torch.testing.assert_close(after, stock, atol=1e-4, rtol=1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

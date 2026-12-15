@@ -9,6 +9,16 @@ target's real cache, and any failure exits non-zero. It covers HumanEval,
 GSM8K, MATH-500 and MBPP, multi-NPU problem sharding, and optional NPU
 W8A8/W4A4/mixed quantization of the draft. The loop is
 ``inference/acceptance.py``.
+
+Prompts are single user turns rendered by the target tokenizer's built-in
+chat template with thinking on by default (matching the training ``qwen3.5``
+template); use ``--no-enable-thinking`` or ``--no-use-chat-template`` only for
+diagnostics or to match a non-thinking training recipe.
+
+Two torch paths of the target, HF's loop over the MoE experts and its chunked
+delta rule on short chunks, are swapped for batched forms at start-up, each
+kept only where it matches the stock layer on the device; ``--no-fast-path``
+keeps the stock ones. The run prints how long each phase took.
 """
 
 from __future__ import annotations
@@ -75,6 +85,7 @@ def run_acceptance_check(
     max_new_tokens: int = 1024,
     temperature: float = 0.0,
     use_chat_template: bool = True,
+    enable_thinking: bool = True,
     universal_prefix: str = "",
     include_incomplete_blocks: bool = False,
     npu_id: Optional[int] = None,
@@ -96,6 +107,7 @@ def run_acceptance_check(
     check_lossless: int = 4,
     out_dir: str = _OUT_DIR,
     trust_remote_code: bool = True,
+    fast_path: bool = True,
 ) -> dict[str, Any]:
     """One shard of one benchmark: the call the command line makes."""
     device = _resolve_device(npu_id)
@@ -139,9 +151,11 @@ def run_acceptance_check(
         attention=attention,
         quantize=quantize,
         use_chat_template=use_chat_template,
+        enable_thinking=enable_thinking,
         include_incomplete=include_incomplete_blocks,
         check_lossless=check_lossless,
         trust_remote_code=trust_remote_code,
+        fast_path=fast_path,
     )
 
 
@@ -179,11 +193,30 @@ def _parser() -> argparse.ArgumentParser:
     add("--top-k", type=int, default=0, help="target top-k at T>0; 0 leaves it off")
     add("--top-p", type=float, default=1.0, help="target top-p at T>0")
     add("--seed", type=int, default=None)
-    add("--use-chat-template", action="store_true", default=True)
+    add(
+        "--use-chat-template",
+        action="store_true",
+        default=True,
+        help="wrap each prompt in the target tokenizer's built-in chat "
+        "template (default)",
+    )
     add(
         "--no-use-chat-template",
         action="store_false",
         dest="use_chat_template",
+    )
+    add(
+        "--enable-thinking",
+        action="store_true",
+        default=True,
+        help="render the chat template with thinking on (default; matches the "
+        "training qwen3.5 template)",
+    )
+    add(
+        "--no-enable-thinking",
+        action="store_false",
+        dest="enable_thinking",
+        help="render the chat template with thinking off",
     )
     add("--universal-prefix", default="")
     add("--include-incomplete-blocks", action="store_true")
@@ -212,6 +245,12 @@ def _parser() -> argparse.ArgumentParser:
         "(serving) or the taps it was trained on",
     )
     add("--attention", default="sdpa", choices=["sdpa", "eager"])
+    add(
+        "--no-fast-path",
+        dest="fast_path",
+        action="store_false",
+        help="keep the target's stock MoE loop and chunked delta rule",
+    )
     add(
         "--dtype",
         default=None,
