@@ -432,6 +432,8 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     store_root: Optional[str] = None
     store_id: Optional[str] = None
     server_urls: List[str] = Field(default_factory=list)
+    #: Capture request format for external SGLang servers.
+    server_capture: Literal["patch", "plugin"] = "patch"
     mooncake_metadata_server: Optional[str] = None
     mooncake_master_server_addr: Optional[str] = None
     mooncake_local_hostname: Optional[str] = None
@@ -488,6 +490,11 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
                 "deployment.disaggregated.store_root is required for shared_dir"
             )
         if self.managed_local is not None:
+            if self.server_capture == "plugin":
+                raise ValueError(
+                    "deployment.disaggregated.server_capture=plugin requires "
+                    "external SGLang capture servers"
+                )
             if self.backend != "mooncake":
                 raise ValueError("managed_local requires backend=mooncake")
             if self.store_root:

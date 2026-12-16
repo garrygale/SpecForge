@@ -655,6 +655,7 @@ def _build_online(
                 algorithm=algorithm.name,
                 schema=capture_schema,
                 request_input_adapter=input_adapter,
+                server_capture=cfg.deployment.disaggregated.server_capture,
                 target_model_version=cfg.model.target_model_path,
                 timeout_s=(
                     cfg.deployment.disaggregated.capture_timeout_s

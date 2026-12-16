@@ -15,6 +15,7 @@ zero-copy ``MooncakeFeatureStore.get``. The real-server end-to-end lives in
 
 import base64
 import ctypes
+import json
 import os
 import tempfile
 import unittest
@@ -347,6 +348,51 @@ def _mk(
 
 
 class TestServerCaptureAdapter(unittest.TestCase):
+    def test_plugin_capture_sends_a_spec_in_each_samples_sampling_params(self):
+        from specforge.config.schema import DisaggregatedDeploymentConfig
+
+        deployment = DisaggregatedDeploymentConfig(
+            control_dir="/control",
+            backend="mooncake",
+            server_urls=["http://server:30000"],
+            server_capture="plugin",
+        )
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        tasks = [_task(0, 4), _task(1, 6)]
+
+        def plugin_server(url, json_body, timeout):
+            self.assertNotIn("spec_capture", json_body)
+            self.assertEqual(len(tasks), len(json_body["sampling_params"]))
+            specs = []
+            for params, task in zip(json_body["sampling_params"], tasks):
+                self.assertEqual(0, params["max_new_tokens"])
+                spec = json.loads(params["custom_params"]["spec_capture"])
+                self.assertEqual(f"run0:{task.task_id}", spec["sample_id"])
+                specs.append(spec)
+            rows = server(url, {**json_body, "spec_capture": specs}, timeout)
+            for row in rows:
+                meta = row["meta_info"]
+                meta["spec_capture"] = [meta["spec_capture"]]
+            return rows
+
+        adapter = SGLangServerCaptureAdapter(
+            deployment.server_urls[0],
+            store,
+            run_id="run0",
+            algorithm="eagle3",
+            schema=_capture_schema("eagle3"),
+            server_capture=deployment.server_capture,
+            post_fn=plugin_server,
+        )
+        refs = adapter.produce_refs(tasks, capture=_eagle3_contract())
+
+        self.assertEqual(
+            [f"run0:{task.task_id}" for task in tasks],
+            [ref.sample_id for ref in refs],
+        )
+
     def test_domino_ce_only_capture_tolerates_a_server_without_last_hidden(self):
         """Regression: CE-only Domino online runs must still publish refs.
 

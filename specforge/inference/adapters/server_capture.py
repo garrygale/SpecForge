@@ -8,9 +8,8 @@
 #     http://www.apache.org/licenses/LICENSE-2.0
 """Server-side spec-capture rollout source (zero-copy Mooncake transport).
 
-An external SGLang server patched with
-``patches/sglang/v0.5.18/spec-capture.patch`` runs
-the prefill and writes captured features straight into Mooncake in
+An external SGLang server with the SpecForge capture plugin or patch runs the
+prefill and writes captured features straight into Mooncake in
 :class:`MooncakeFeatureStore`'s key layout. Tensors never pass through this
 process — the ``/generate`` response's ``meta_info["spec_capture"]`` carries
 only key/shape/dtype, from which :meth:`SGLangServerCaptureAdapter.produce_refs`
@@ -24,10 +23,11 @@ tensors.  The application composition root injects an algorithm-owned
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 from specforge.inference.capture import (
     CaptureConfig,
@@ -140,6 +140,7 @@ class SGLangServerCaptureAdapter:
         algorithm: str,
         schema: ServerCaptureSchema,
         request_input_adapter=None,
+        server_capture: Literal["patch", "plugin"] = "patch",
         timeout_s: float = 300.0,
         post_fn: Optional[Callable[..., Any]] = None,
         target_model_version: str = "unknown",
@@ -174,6 +175,7 @@ class SGLangServerCaptureAdapter:
                 "request_input_adapter must expose build_request_inputs(tasks)"
             )
         self.request_input_adapter = request_input_adapter
+        self.server_capture = server_capture
         self.timeout_s = timeout_s
         self.post_fn = post_fn or _default_post
         self.target_model_version = target_model_version
@@ -364,9 +366,19 @@ class SGLangServerCaptureAdapter:
         # targets. Retries need a new key because the prior attempt may have
         # populated its namespace before the response was lost.
         body["extra_key"] = [uuid.uuid4().hex for _ in group]
-        body["sampling_params"] = {"temperature": 0.0, "max_new_tokens": 0}
+        sampling_params = {"temperature": 0.0, "max_new_tokens": 0}
         capture_payloads = [self._spec_capture_payload(t) for t in group]
-        body["spec_capture"] = capture_payloads
+        if self.server_capture == "plugin":
+            body["sampling_params"] = [
+                {
+                    **sampling_params,
+                    "custom_params": {"spec_capture": json.dumps(payload)},
+                }
+                for payload in capture_payloads
+            ]
+        else:
+            body["sampling_params"] = sampling_params
+            body["spec_capture"] = capture_payloads
         for payload in capture_payloads:
             feature_names = list(payload["features"].values())
             feature_names.extend(
@@ -407,8 +419,8 @@ class SGLangServerCaptureAdapter:
                         task_id=task.task_id,
                         reason=(
                             "server_capture: response carries no spec_capture "
-                            "result — is the server patched and launched with "
-                            "--enable-spec-capture?"
+                            f"result — check the server's {self.server_capture} "
+                            "capture configuration"
                         ),
                         retryable=False,
                     )
