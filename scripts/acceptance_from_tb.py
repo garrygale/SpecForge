@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Acceptance length from a mined-anchor training run's TensorBoard log.
+"""Acceptance length from a mined-anchor run, read off its TensorBoard log.
+
+Give it the config the run was started with::
+
+    python scripts/acceptance_from_tb.py --config run.yaml [--ids]
 
 A run with ``training.anchor_policy: mined`` and one sample per optimizer step
 (``nproc_per_node``, ``batch_size``, ``accumulation_steps`` and ``log_interval``
@@ -13,19 +17,20 @@ walks. So
 
 are the two means ``check_acceptance.py`` and the service script report.
 
-With ``--jsonl``, the file the run trained on, every problem's supervised
-tokens are counted the way the trainer counts them and set against
-``sum(accept_len * count)``: the same number when every chain walked its whole
-response. A gap means chains were subsampled (``training.num_anchors`` too
-small), samples were dropped, or the run did not cover the file exactly once.
-``--ids`` also names the problem behind each step and shows how many line up.
+The config's data file is then read with its tokenizer, template and
+``max_length``, and every problem's supervised tokens are counted the way the
+trainer counts them, against ``sum(accept_len * count)``: the same number per
+epoch when every chain walked its whole response. A gap means chains were
+subsampled (``num_anchors`` too small), samples were dropped, or the run did
+not cover the file. ``--ids`` also names the problem behind each step and
+shows how many line up.
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
-import json
+import inspect
 import os
 import statistics
 import sys
@@ -37,6 +42,8 @@ if _ROOT not in sys.path:
 ACCEPT = "train/accept_len"
 COUNT = "train/mined_anchor_count"
 FULL = "train/mined_full_accept"
+# dflash_min_loss_tokens: every dflash-family strategy drops a sample with fewer
+MIN_LOSS_TOKENS = 2
 TOLERANCE = 0.005
 
 
@@ -64,47 +71,59 @@ def read_scalars(where: str):
     }
 
 
-def read_rows(jsonl: str, shuffled: bool, seed: int) -> list:
-    """The JSONL's rows, in file order or in the order the trainer takes them."""
-    if not shuffled:
-        with open(jsonl, encoding="utf-8") as handle:
-            return [json.loads(line) for line in handle if line.strip()]
+def config_path(path: str, config_dir: str) -> str:
+    """A path from the config, taken from where the run was started or beside the config."""
+    if not path or os.path.exists(path):
+        return path
+    beside = os.path.join(config_dir, path)
+    return beside if os.path.exists(beside) else path
+
+
+def shuffle_seed() -> int:
+    """The seed the trainer shuffles the data with when nothing passes one."""
+    from specforge.data.preprocessing import build_eagle3_dataset
+
+    return inspect.signature(build_eagle3_dataset).parameters["shuffle_seed"].default
+
+
+def trainer_rows(jsonl: str, max_prompts):
+    """The data file's rows in the order the trainer takes them.
+
+    The first ``max_prompts`` in file order when capped, then the dataset
+    shuffled with the seed ``build_eagle3_dataset`` defaults to.
+    """
     from datasets import load_dataset
 
-    return list(
-        load_dataset("json", data_files=jsonl, split="train").shuffle(seed=seed)
-    )
+    dataset = load_dataset("json", data_files=jsonl, split="train")
+    if max_prompts not in (None, 0) and max_prompts < len(dataset):
+        dataset = dataset.select(range(max_prompts))
+    return list(dataset.shuffle(seed=shuffle_seed()))
 
 
-def supervised(jsonl: str, args, tokenizer) -> list:
-    """``(id, supervised tokens, cut by max_length, kept by the trainer)`` per problem."""
-    from specforge.data.loss_mask import has_consecutive_supervised_tokens
+def supervised(jsonl: str, config, tokenizer) -> list:
+    """``(id, supervised tokens, cut by max_length)`` per row, then the rows the trainer keeps."""
     from specforge.data.preprocessing import preprocess_conversations
     from specforge.data.template import TEMPLATE_REGISTRY
 
-    template = TEMPLATE_REGISTRY.get(args.chat_template)
+    data = config.data
+    template = TEMPLATE_REGISTRY.get(data.chat_template)
+    preformatted = data.is_preformatted
     out = []
-    for row in read_rows(jsonl, args.ids, args.seed):
+    for row in trainer_rows(jsonl, data.max_prompts):
         parsed = preprocess_conversations(
             tokenizer,
-            [row["conversations"]],
+            [row["text"] if preformatted else row["conversations"]],
             template,
-            args.max_length,
-            train_only_last_turn=args.train_only_last_turn,
+            data.max_length,
+            is_preformatted=preformatted,
+            train_only_last_turn=data.train_only_last_turn,
             tools=[[]],
         )
         ids, mask = parsed["input_ids"][0], parsed["loss_mask"][0]
-        tokens = int(mask.sum())
         out.append(
-            (
-                str(row.get("id", "")),
-                tokens,
-                len(ids) >= args.max_length,
-                tokens >= args.min_loss_tokens
-                and has_consecutive_supervised_tokens(mask),
-            )
+            (str(row.get("id", "")), int(mask.sum()), len(ids) >= data.max_length)
         )
-    return out
+    return out, [problem for problem in out if problem[1] >= MIN_LOSS_TOKENS]
 
 
 def main(argv=None) -> int:
@@ -112,45 +131,37 @@ def main(argv=None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     add = parser.add_argument
-    add("--run", required=True, help="the run's output_dir (or its runs/ directory)")
+    add("--config", required=True, help="the run's config, as given to specforge train")
     add(
-        "--num-anchors",
-        type=int,
+        "--run",
         default=None,
-        help="the run's training.num_anchors, to spot chains that were subsampled",
+        help="where the events are (default: the config's output_dir)",
     )
-    add(
-        "--jsonl",
-        default=None,
-        help="the file the run trained on: turns on the token check",
-    )
-    add(
-        "--target-path",
-        default=None,
-        help="the target model's path, for the tokenizer the check needs",
-    )
-    add("--chat-template", default="qwen3.5")
-    add("--max-length", type=int, default=2048, help="the run's data.max_length")
-    add("--min-loss-tokens", type=int, default=2)
-    add("--train-only-last-turn", action="store_true")
-    add(
-        "--ids",
-        action="store_true",
-        help="name the problem behind each step; needs the run's shuffle seed",
-    )
-    add("--seed", type=int, default=42, help="the trainer shuffles the data with it")
+    add("--jsonl", default=None, help="the data file (default: the config's own)")
+    add("--ids", action="store_true", help="name the problem behind each step")
     add("--show", type=int, default=10, help="steps to list; 0 for none")
+    add(
+        "overrides",
+        nargs="*",
+        help="dotted overrides, if the run was started with them",
+    )
     args = parser.parse_args(argv)
-    if args.jsonl and not args.target_path:
-        parser.error("--jsonl needs --target-path for its tokenizer")
 
-    directory, scalars = read_scalars(args.run)
+    from specforge.config import load_config
+
+    config = load_config(args.config, args.overrides)
+    training = config.training
+    if training.anchor_policy != "mined":
+        raise SystemExit(
+            f"{args.config} has training.anchor_policy: {training.anchor_policy}; "
+            "this reads a run with mined anchors"
+        )
+    config_dir = os.path.dirname(os.path.abspath(args.config))
+    run = args.run or config_path(config.output_dir, config_dir)
+    directory, scalars = read_scalars(run)
     absent = [tag for tag in (ACCEPT, COUNT) if tag not in scalars]
     if absent:
-        raise SystemExit(
-            f"{directory} logs no {absent}: was the run launched with "
-            "training.anchor_policy: mined?"
-        )
+        raise SystemExit(f"{directory} logs no {absent}: the run was not a mined one")
     both = sorted(step for step in scalars[ACCEPT] if step in scalars[COUNT])
     stray = sorted(set(scalars[ACCEPT]) ^ set(scalars[COUNT]))
     live = [
@@ -159,7 +170,7 @@ def main(argv=None) -> int:
         if scalars[COUNT][step] > 0
     ]
     if not live:
-        raise SystemExit(f"{directory} has no step with both tags and an anchor")
+        raise SystemExit(f"{directory} has no step with both numbers and an anchor")
 
     accepts = [accept for _, accept, _ in live]
     counts = [count for _, _, count in live]
@@ -185,29 +196,50 @@ def main(argv=None) -> int:
     if FULL in scalars:
         full = sum(scalars[FULL].get(step, 0.0) * count for step, _, count in live)
         print(f"blocks accepted in full: {100.0 * full / anchors:.1f}%")
-    if args.num_anchors is not None:
-        capped = [step for step, _, count in live if count >= args.num_anchors]
+    capped = [step for step, _, count in live if count >= training.num_anchors]
+    print(
+        f"chains at the num_anchors cap ({training.num_anchors}): {len(capped)}"
+        + (f", first at step {capped[0]}" if capped else "")
+    )
+    crowded = [
+        name
+        for name in ("batch_size", "accumulation_steps", "log_interval")
+        if getattr(training, name) != 1
+    ]
+    if config.deployment.trainer.nproc_per_node != 1:
+        crowded.append("nproc_per_node")
+    if crowded:
         print(
-            f"chains at the num_anchors cap ({args.num_anchors}): {len(capped)}"
-            + (f", first at step {capped[0]}" if capped else "")
+            f"warning: {', '.join(crowded)} are not 1, so a logged step can hold "
+            "several problems: the simple mean and the token check are approximations"
         )
-    if not args.jsonl:
+
+    path = args.jsonl or config.data.prompts_path or config.data.train_data_path
+    where = config_path(path, config_dir)
+    if not where or not os.path.exists(where):
+        if args.jsonl:
+            raise SystemExit(f"no data file at {where}")
+        print(f"token check skipped: the config's data file {path} is not here")
         return 0
 
     from transformers import AutoTokenizer
 
-    problems = supervised(
-        args.jsonl,
-        args,
-        AutoTokenizer.from_pretrained(args.target_path, trust_remote_code=True),
+    problems, kept = supervised(
+        where,
+        config,
+        AutoTokenizer.from_pretrained(
+            config.model.target_model_path,
+            trust_remote_code=config.model.trust_remote_code,
+        ),
     )
-    kept = [problem for problem in problems if problem[3]]
-    tokens = sum(problem[1] for problem in kept)
+    epochs = training.num_epochs
+    tokens = epochs * sum(problem[1] for problem in kept)
     ratio = committed / tokens if tokens else float("nan")
     print(
-        f"token check: sum(accept_len * count) = {committed:.0f} against "
-        f"{tokens} supervised tokens in {len(kept)} of {len(problems)} problems of "
-        f"{args.jsonl}; ratio {ratio:.6f}; cut by max_length {args.max_length}: "
+        f"token check: sum(accept_len * count) = {committed:.0f} against {tokens} "
+        f"supervised tokens ({epochs} epoch{'s' if epochs != 1 else ''} of "
+        f"{len(kept)} of {len(problems)} problems in {where}); ratio {ratio:.6f}; "
+        f"cut by max_length {config.data.max_length}: "
         f"{sum(problem[2] for problem in kept)}"
     )
     holds = abs(ratio - 1.0) <= TOLERANCE
@@ -217,10 +249,14 @@ def main(argv=None) -> int:
         print(
             "  off: below 1, chains were subsampled (raise training.num_anchors), "
             "samples were dropped or the run stopped early; above 1, the run "
-            "covered the file more than once"
+            "covered the data more times than num_epochs says"
         )
 
-    order = kept if args.ids else [("", 0, False, True)] * len(live)
+    order = (
+        [kept[index % len(kept)] for index in range(len(live))]
+        if args.ids
+        else [("", 0, False)] * len(live)
+    )
     rows = [
         (step, problem[0], problem[1], accept * count)
         for (step, accept, count), problem in zip(live, order)
@@ -231,7 +267,7 @@ def main(argv=None) -> int:
         )
         print(
             f"order: {lined}/{len(rows)} steps line up with a problem "
-            f"(seed {args.seed}); steps {len(live)}, problems {len(kept)}"
+            f"(seed {shuffle_seed()}); steps {len(live)}, problems {len(kept)}"
         )
     for step, ident, row, product in rows[: args.show]:
         print(
