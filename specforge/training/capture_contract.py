@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import FrozenSet
+from typing import Any, FrozenSet
 
 from specforge.algorithms.common.providers import ServerCaptureLayout
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -38,15 +38,21 @@ def resolve_streaming_capture(
     cfg: Config,
     *,
     algorithm: AlgorithmRegistration,
+    draft_config: Any = None,
 ) -> ResolvedStreamingCapture:
-    """Resolve the effective streaming capture request for one run."""
+    """Resolve the effective streaming capture request for one run.
+
+    ``draft_config`` is the resolved draft config when the algorithm's
+    optional-tensor policy depends on draft features. ``None`` keeps the
+    objective-only policy.
+    """
 
     modality = cfg.model.input_modality
     streaming = algorithm.providers.server_streaming_for(modality)
     contract = algorithm.spec.feature_contract("streaming", modality)
     needed = frozenset()
     if streaming.resolve_optional_tensors is not None:
-        needed = frozenset(streaming.resolve_optional_tensors(cfg))
+        needed = frozenset(streaming.resolve_optional_tensors(cfg, draft_config))
     undeclared = needed - contract.optional_tensors
     if undeclared:
         raise ValueError(

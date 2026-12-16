@@ -148,6 +148,7 @@ def _capture(server_url, target_model_path, draft_config_path, tokens, timeout):
         resolve_streaming_capture,
     )
     from specforge.training.disaggregated import _mooncake_store
+    from specforge.training.model_loading import resolve_draft_config
 
     algorithm = builtin_algorithm_registry().resolve("domino")
     config = Config.model_validate(
@@ -176,7 +177,12 @@ def _capture(server_url, target_model_path, draft_config_path, tokens, timeout):
         }
     )
     contract = resolve_server_capture_contract(config, algorithm=algorithm)
-    request = resolve_streaming_capture(config, algorithm=algorithm)
+    draft_config = resolve_draft_config(
+        config, provider=algorithm.providers.model.draft_config
+    )
+    request = resolve_streaming_capture(
+        config, algorithm=algorithm, draft_config=draft_config
+    )
     layout = request.layout
     capture = CaptureConfig.from_strategy(
         required_features=request.required_features,

@@ -199,12 +199,14 @@ class TestTrainingForward(unittest.TestCase):
             hidden_states,
             loss_mask,
             max_valid_anchors=None,
+            target_last_hidden_states=None,
         ):
             del (
                 self,
                 hidden_states,
                 loss_mask,
                 max_valid_anchors,
+                target_last_hidden_states,
             )
             return (
                 torch.zeros(1, 1, dtype=torch.long, device=input_ids.device),
@@ -316,8 +318,16 @@ class TestTrainingForward(unittest.TestCase):
             anchor_policy="mined",
         )
 
-        def mining_blocks(self, input_ids, hidden_states, loss_mask, max_valid_anchors=None):
+        def mining_blocks(
+            self,
+            input_ids,
+            hidden_states,
+            loss_mask,
+            max_valid_anchors=None,
+            target_last_hidden_states=None,
+        ):
             del hidden_states, loss_mask, max_valid_anchors
+            del target_last_hidden_states
             self._mined_segments = {
                 "segment_lens": torch.zeros(1, 1, dtype=torch.long),
                 "proposal_ids": torch.zeros(1, 1, 4, dtype=torch.long),

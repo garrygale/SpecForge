@@ -442,6 +442,13 @@ def warm_start_draft_model(
     allowed_missing = set()
     if allow_missing_embedding:
         allowed_missing = {key for key in result.missing_keys if "embed" in key.lower()}
+    if getattr(model, "mtp_fusion", None) is not None:
+        # The fusion opening is a new optional head. Its weights may come from
+        # the target MTP layer before this load (see _finish_registered_draft);
+        # a checkpoint without the head leaves those initialized weights in place.
+        allowed_missing |= {
+            key for key in result.missing_keys if key.startswith("mtp_fusion.")
+        }
     required_missing = sorted(set(result.missing_keys) - allowed_missing)
     if required_missing:
         raise ValueError(

@@ -550,10 +550,10 @@ class ServerStreamingProvider:
     or media requests.
 
     ``resolve_optional_tensors`` is the algorithm-owned policy for the
-    contract's ``optional_tensors``: it maps one resolved run config onto the
-    optional tensors that run actually consumes, so an artifact an objective
-    does not need is never requested from the capture server. Leaving it unset
-    means "no optional tensor is needed".
+    contract's ``optional_tensors``: it maps one resolved run config and draft
+    config onto the optional tensors that run actually consumes, so an
+    artifact a draft does not need is never requested from the capture server.
+    Leaving it unset means "no optional tensor is needed".
     """
 
     modality: str

@@ -71,6 +71,7 @@ HCA_FIELDS = frozenset({"variants", "hops", "bias_mode", "max_entries"})
 # variant -> coff; win = coff * hop, so "hat" pools 50%-overlapping windows.
 HCA_COFF = {"vanilla": 1, "hat": 2}
 HCA_WINDOW_BUDGET = 2048
+MTP_FUSION_INITS = ("target", "random")
 
 
 def _dflash_method_config(config) -> dict:
@@ -852,6 +853,67 @@ def apply_partial_rotary_pos_emb(q, k, cos, sin):
     """Rotate ``q`` and ``k`` alike; all four align over the sequence axis."""
 
     return rotate_partial(q, cos, sin), rotate_partial(k, cos, sin)
+
+
+class DFlashMTPFusion(nn.Module):
+    """DFly2's anchor-slot MTP fusion over the target's post-norm last hidden.
+
+    Each block's slot 0 is the anchor token ``x_a``; the target final hidden
+    at ``a - 1`` predicts that anchor token. SpecForge captures that hidden
+    after the target's final norm, so the frozen final norm in DFly2 folds
+    into the capture and only the trainable module norms remain. The
+    per-channel gate starts at zero, making a fresh fusion the identity.
+    """
+
+    def __init__(self, hidden_size, block_size, eps, make_rms_norm):
+        super().__init__()
+        self.block_size = int(block_size)
+        self.enorm = make_rms_norm(hidden_size, eps)
+        self.hnorm = make_rms_norm(hidden_size, eps)
+        self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        self.gate = nn.Parameter(torch.zeros(hidden_size))
+        self.last_stats = {}
+
+    def forward(self, noise_embedding, target_last_hidden_states, position_ids):
+        query_len = noise_embedding.shape[1]
+        if query_len % self.block_size:
+            raise ValueError(
+                "MTP fusion needs whole blocks: noise_embedding has "
+                f"{query_len} slots, block_size={self.block_size}"
+            )
+        if position_ids.shape[1] < query_len:
+            raise ValueError(
+                "MTP fusion needs the anchor positions: position_ids has "
+                f"{position_ids.shape[1]} positions for {query_len} query slots"
+            )
+        # position_ids may carry the context rows ahead of the block rows;
+        # the query slots are always the tail.
+        anchors = position_ids[:, -query_len:][:, :: self.block_size]
+        previous = (anchors - 1).clamp(
+            min=0, max=target_last_hidden_states.shape[1] - 1
+        )
+        gathered = target_last_hidden_states.gather(
+            1,
+            previous.unsqueeze(-1).expand(-1, -1, target_last_hidden_states.shape[-1]),
+        )
+        anchor_embedding = noise_embedding[:, :: self.block_size]
+        fused = self.eh_proj(
+            torch.cat((self.enorm(anchor_embedding), self.hnorm(gathered)), dim=-1)
+        )
+        valid = (anchors > 0).to(fused.dtype).unsqueeze(-1)
+        update = self.gate * fused * valid
+        with torch.no_grad():
+            keep = valid.float()
+            injected = (update.float().pow(2) * keep).sum()
+            base = (anchor_embedding.float().pow(2) * keep).sum()
+            gate = self.gate.detach().float()
+            self.last_stats = {
+                "mtp_fusion_gate": gate.pow(2).mean().sqrt(),
+                "mtp_fusion_ratio": (injected / base.clamp(min=1e-12)).sqrt(),
+            }
+        out = noise_embedding.clone()
+        out[:, :: self.block_size] = anchor_embedding + update
+        return out
 
 
 def _rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
@@ -1902,6 +1964,30 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         else:
             self.input_proj = None
             self.output_proj = None
+        mtp_fusion = _require_bool_config(
+            dflash_config.get("mtp_fusion", False),
+            "dflash_config.mtp_fusion",
+        )
+        mtp_fusion_init = dflash_config.get("mtp_fusion_init", "target")
+        if (
+            not isinstance(mtp_fusion_init, str)
+            or mtp_fusion_init not in MTP_FUSION_INITS
+        ):
+            raise ValueError(
+                "dflash_config.mtp_fusion_init must be one of "
+                f"{MTP_FUSION_INITS}, got {mtp_fusion_init!r}"
+            )
+        self.mtp_fusion_init = mtp_fusion_init
+        self.mtp_fusion = (
+            DFlashMTPFusion(
+                self.target_hidden_size,
+                self.block_size,
+                config.rms_norm_eps,
+                kernels.make_rms_norm,
+            )
+            if mtp_fusion
+            else None
+        )
         self.layer_sliding_windows = tuple(
             get_layer_sliding_window(config, layer_idx)
             for layer_idx in range(config.num_hidden_layers)
@@ -2230,6 +2316,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
         context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        target_last_hidden_states: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         if self.tkv and context_kv is None:
@@ -2237,6 +2324,15 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 "tkv drafts need context_kv: the frozen target K/V for every layer"
             )
         hidden_states = noise_embedding
+        if self.mtp_fusion is not None:
+            if target_last_hidden_states is None:
+                raise ValueError(
+                    "dflash_config.mtp_fusion needs the target's post-norm "
+                    "final hidden states at the anchor predecessors"
+                )
+            hidden_states = self.mtp_fusion(
+                hidden_states, target_last_hidden_states, position_ids
+            )
         if self.input_proj is not None:
             hidden_states = self.input_proj(hidden_states)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -192,16 +193,21 @@ class BuiltinProviderParityTest(unittest.TestCase):
 
         ce_config = config_for()
         self.assertFalse(ce_config.training.domino_l1_enabled)
-        ce_only = resolve_streaming_capture(ce_config, algorithm=registration)
+        draft = SimpleNamespace(dflash_config={})
+        ce_only = resolve_streaming_capture(
+            ce_config, algorithm=registration, draft_config=draft
+        )
         self.assertIsNone(ce_only.layout.last_hidden_feature)
         self.assertEqual(
             {"input_ids", "loss_mask", "hidden_states"},
             ce_only.required_features,
         )
 
-        tv_config = config_for(domino_l1_loss_alpha=0.9)
+        tv_config = config_for(domino_l1_loss_alpha=0.9, domino_final_tv_loss=True)
         self.assertTrue(tv_config.training.domino_l1_enabled)
-        enabled = resolve_streaming_capture(tv_config, algorithm=registration)
+        enabled = resolve_streaming_capture(
+            tv_config, algorithm=registration, draft_config=draft
+        )
         self.assertEqual(
             "target_last_hidden_states",
             enabled.layout.last_hidden_feature,
@@ -223,8 +229,24 @@ class BuiltinProviderParityTest(unittest.TestCase):
                 domino_final_tv_loss=False,
             ),
             algorithm=registration,
+            draft_config=draft,
         )
         self.assertIsNone(alpha_without_toggle.layout.last_hidden_feature)
+
+        fusion_draft = SimpleNamespace(dflash_config={"mtp_fusion": True})
+        fusion = resolve_streaming_capture(
+            ce_config, algorithm=registration, draft_config=fusion_draft
+        )
+        self.assertEqual("target_last_hidden_states", fusion.layout.last_hidden_feature)
+        self.assertEqual(
+            {
+                "input_ids",
+                "loss_mask",
+                "hidden_states",
+                "target_last_hidden_states",
+            },
+            fusion.required_features,
+        )
 
     def test_step_factories_preserve_concrete_strategy_types(self):
         expected = {

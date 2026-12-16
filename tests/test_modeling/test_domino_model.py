@@ -84,8 +84,10 @@ class TestDominoDraftModel(unittest.TestCase):
             hidden_states,
             loss_mask,
             max_valid_anchors=None,
+            target_last_hidden_states=None,
         ):
             del hidden_states, loss_mask, max_valid_anchors
+            del target_last_hidden_states
             return (
                 torch.zeros(1, 1, dtype=torch.long, device=input_ids.device),
                 torch.ones(1, 1, dtype=torch.bool, device=input_ids.device),
@@ -160,6 +162,7 @@ class TestDominoDraftModel(unittest.TestCase):
                         hidden_states,
                         loss_mask,
                         max_valid_anchors=None,
+                        target_last_hidden_states=None,
                     ):
                         del (
                             self,
@@ -167,6 +170,7 @@ class TestDominoDraftModel(unittest.TestCase):
                             hidden_states,
                             loss_mask,
                             max_valid_anchors,
+                            target_last_hidden_states,
                         )
                         return anchors, keep_mask, output_hidden
 
@@ -300,8 +304,10 @@ class TestDominoDraftModel(unittest.TestCase):
             hidden_states,
             loss_mask,
             max_valid_anchors=None,
+            target_last_hidden_states=None,
         ):
             del hidden_states, loss_mask, max_valid_anchors
+            del target_last_hidden_states
             return (
                 anchors.to(input_ids.device),
                 keep_mask.to(input_ids.device),
@@ -744,8 +750,10 @@ class TestDominoDraftModel(unittest.TestCase):
             hidden_states,
             loss_mask,
             max_valid_anchors=None,
+            target_last_hidden_states=None,
         ):
             del hidden_states, loss_mask, max_valid_anchors
+            del target_last_hidden_states
             return (
                 torch.tensor([[0, 4]], device=input_ids.device),
                 torch.ones(1, 2, dtype=torch.bool, device=input_ids.device),

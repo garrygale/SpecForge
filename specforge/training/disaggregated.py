@@ -637,7 +637,9 @@ def _build_online(
         # Resolve the artifacts this run actually consumes: optional tensors
         # (such as Domino's teacher state) stay out of the request unless the
         # resolved objective enables them.
-        capture = resolve_streaming_capture(cfg, algorithm=algorithm)
+        capture = resolve_streaming_capture(
+            cfg, algorithm=algorithm, draft_config=draft_config
+        )
         layout = capture.layout
         capture_schema = ServerCaptureSchema(
             aux_feature=layout.aux_feature,

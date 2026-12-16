@@ -64,15 +64,19 @@ def step_options(config):
     return domino_strategy_kwargs(config)
 
 
-def resolve_optional_tensors(config):
-    """Request the captured target distribution only when the objective uses it.
+def resolve_optional_tensors(config, draft_config=None):
+    """Request the captured target distribution only when this run uses it.
 
     ``target_last_hidden_states`` is optional for Domino: the CE-only objective
     never reads it, so an online run must not depend on a capture server that
-    produces the ``last_hidden`` artifact.
+    produces the ``last_hidden`` artifact. The same post-norm artifact feeds
+    ``dflash_config.mtp_fusion``, independent of the TV objective.
     """
 
-    if config.training.domino_l1_enabled:
+    fusion = bool(
+        (getattr(draft_config, "dflash_config", None) or {}).get("mtp_fusion", False)
+    )
+    if config.training.domino_l1_enabled or fusion:
         return frozenset({"target_last_hidden_states"})
     return frozenset()
 
@@ -162,6 +166,11 @@ def resume_contract(config, draft_model, training_model):
         "domino_l1_loss_alpha": float(training_model.domino_l1_loss_alpha),
         "domino_base_tv_loss": bool(training_model.domino_base_tv_loss),
         "domino_final_tv_loss": bool(training_model.domino_final_tv_loss),
+        **(
+            {"domino_mtp_fusion": True}
+            if getattr(draft_model, "mtp_fusion", None) is not None
+            else {}
+        ),
         **tkv_resume_contract(draft_model, ALGORITHM_NAME),
     }
 

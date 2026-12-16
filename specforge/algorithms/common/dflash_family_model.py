@@ -453,6 +453,7 @@ class OnlineDFlashModel(nn.Module):
         self.anchor_mining_head_chunk_blocks = int(anchor_mining_head_chunk_blocks)
         self._mining_stats: Optional[Dict[str, torch.Tensor]] = None
         self._mined_segments: Optional[Dict[str, torch.Tensor]] = None
+        self._mtp_fusion_stats: Dict[str, torch.Tensor] = {}
         self.loss_type = loss_type
         self.dpace_alpha = dpace_alpha
         self.selector_loss_alpha = float(selector_loss_alpha)
@@ -598,6 +599,7 @@ class OnlineDFlashModel(nn.Module):
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         loss_mask: torch.Tensor,
+        target_last_hidden_states: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Mine the verification-restart anchor chain (Draft-OPD style).
 
@@ -663,6 +665,11 @@ class OnlineDFlashModel(nn.Module):
                     anchor_positions=cand.view(1, -1),
                     block_keep_mask=torch.ones(
                         1, c1 - c0, dtype=torch.bool, device=device
+                    ),
+                    target_last_hidden_states=(
+                        None
+                        if target_last_hidden_states is None
+                        else target_last_hidden_states[b : b + 1]
                     ),
                 )
                 hidden4d = out_hidden.reshape(1, c1 - c0, block_size, -1)
@@ -836,16 +843,21 @@ class OnlineDFlashModel(nn.Module):
         max_valid_anchors: Optional[int] = None,
         anchor_positions: Optional[torch.Tensor] = None,
         block_keep_mask: Optional[torch.Tensor] = None,
+        target_last_hidden_states: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
+        self._mtp_fusion_stats = {}
         self._mining_stats = None
         self._mined_segments = None
         if anchor_positions is None and block_keep_mask is None:
             if self.anchor_policy == "mined":
                 anchor_positions, block_keep_mask = self._mine_anchor_positions(
-                    input_ids, hidden_states, loss_mask
+                    input_ids,
+                    hidden_states,
+                    loss_mask,
+                    target_last_hidden_states=target_last_hidden_states,
                 )
             else:
                 anchor_positions, block_keep_mask = self._sample_anchor_positions(
@@ -943,6 +955,13 @@ class OnlineDFlashModel(nn.Module):
                 }
 
         draft_kwargs = {}
+        if getattr(self.draft_model, "mtp_fusion", None) is not None:
+            if target_last_hidden_states is None:
+                raise ValueError(
+                    "this draft uses mtp_fusion, but the batch has no "
+                    "target_last_hidden_states"
+                )
+            draft_kwargs["target_last_hidden_states"] = target_last_hidden_states
         if getattr(self.draft_model, "tkv", False):
             # Frozen target projections rebuild the paired layers' cached K/V
             # from the taps; the draft must not derive its context K/V itself.
@@ -981,6 +1000,9 @@ class OnlineDFlashModel(nn.Module):
             attention_mask=dflash_attn_mask,
             **draft_kwargs,
         )
+        fusion = getattr(self.draft_model, "mtp_fusion", None)
+        if fusion is not None:
+            self._mtp_fusion_stats = dict(fusion.last_stats)
         return anchor_positions, block_keep_mask, output_hidden
 
     def _selector_chunk_terms(
@@ -1772,6 +1794,7 @@ class OnlineDominoModel(OnlineDFlashModel):
             hidden_states=hidden_states,
             loss_mask=loss_mask,
             max_valid_anchors=max_valid_anchors,
+            target_last_hidden_states=target_last_hidden_states,
         )
 
         label_start = 1 if self.shift_label else 0
@@ -2003,6 +2026,8 @@ class OnlineDominoModel(OnlineDFlashModel):
                     rej_kl_den.detach().clamp_min(1e-6),
                 )
 
+        if self._mtp_fusion_stats:
+            metrics.update(self._mtp_fusion_stats)
         return loss, accuracy, metrics
 
 

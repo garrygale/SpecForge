@@ -115,6 +115,7 @@ def main(argv=None) -> int:
         resolve_server_capture_contract,
         resolve_streaming_capture,
     )
+    from specforge.training.model_loading import resolve_draft_config
 
     registry = builtin_algorithm_registry()
     if args.strategy not in registry.names:
@@ -124,7 +125,12 @@ def main(argv=None) -> int:
     config = Config.model_validate(_payload(args))
 
     contract = resolve_server_capture_contract(config, algorithm=algorithm)
-    capture_request = resolve_streaming_capture(config, algorithm=algorithm)
+    draft_config = resolve_draft_config(
+        config, provider=algorithm.providers.model.draft_config
+    )
+    capture_request = resolve_streaming_capture(
+        config, algorithm=algorithm, draft_config=draft_config
+    )
     layout = capture_request.layout
     schema = ServerCaptureSchema(
         aux_feature=layout.aux_feature,

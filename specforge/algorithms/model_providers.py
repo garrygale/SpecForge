@@ -190,6 +190,21 @@ def _finish_registered_draft(
     draft_config: PretrainedConfig,
     draft_model: Any,
 ):
+    fusion = getattr(draft_model, "mtp_fusion", None)
+    if (
+        fusion is not None
+        and getattr(draft_model, "mtp_fusion_init", "random") == "target"
+    ):
+        from specforge.modeling.target.target_mtp_fusion import (
+            init_mtp_fusion_from_target,
+        )
+
+        init_mtp_fusion_from_target(
+            fusion,
+            cfg.model.target_model_path,
+            cache_dir=cfg.model.cache_dir,
+            trust_remote_code=cfg.model.trust_remote_code,
+        )
     _warm_start(cfg, draft_model, draft_config)
     return draft_model.to(device=_device(), dtype=_torch_dtype(cfg))
 
@@ -459,6 +474,10 @@ def describe_draft_features(draft_model: Any) -> str:
                 k=list(dflash_config.get("kv_layer_ids") or ()),
                 n=", k_norm from target" if dflash_config.get("tkv_knorm_init") else "",
             )
+        )
+    if dflash_config.get("mtp_fusion"):
+        features.append(
+            f"mtp_fusion(init={dflash_config.get('mtp_fusion_init', 'target')})"
         )
     if int(dflash_config.get("attn_sink", 0) or 0):
         features.append(f"attn_sink={dflash_config.get('attn_sink')}")
