@@ -155,7 +155,7 @@ def load_problems(
         "gsm8k": (
             load_gsm8k,
             lambda index, row: f"gsm8k_{index}",
-            lambda row: f"Question: {row['question']}\nAnswer:",
+            lambda row: row["question"],
         ),
         "math500": (
             load_math500,

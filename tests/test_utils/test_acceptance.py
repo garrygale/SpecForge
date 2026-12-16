@@ -443,6 +443,20 @@ class PromptFormatTest(unittest.TestCase):
         acceptance.encode(tokenizer, "prompt", enable_thinking=False)
         self.assertFalse(tokenizer.kwargs["enable_thinking"])
 
+    def test_a_gsm8k_problem_is_the_bare_question(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "gsm8k.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps({"question": "How many roads must a man walk down?"})
+                    + "\n"
+                )
+            (problem,) = acceptance.load_problems("gsm8k", "unused", gsm8k_path=path)
+        self.assertEqual(
+            problem,
+            {"task_id": "gsm8k_0", "prompt": "How many roads must a man walk down?"},
+        )
+
     def test_cli_defaults_to_chat_template_and_thinking(self):
         from inference.check_acceptance import _parser
 
