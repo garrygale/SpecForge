@@ -72,6 +72,7 @@ HCA_FIELDS = frozenset({"variants", "hops", "bias_mode", "max_entries"})
 HCA_COFF = {"vanilla": 1, "hat": 2}
 HCA_WINDOW_BUDGET = 2048
 MTP_FUSION_INITS = ("target", "random")
+ANCHOR_KV_ENTRY_INITS = ("target", "random")
 
 
 def _dflash_method_config(config) -> dict:
@@ -529,6 +530,34 @@ def initialize_fusion_weights(weights: torch.Tensor) -> None:
         weights.data[d, t] = 2.0
 
 
+def initialize_anchor_kv_entry_fusion_weights(
+    weights: torch.Tensor,
+    pair_tap_indices,
+    target_logit: float = 2.0,
+) -> None:
+    """Initialize entry flare weights toward each layer's paired target tap.
+
+    The paired tap is the post-layer state feeding the target KV layer whose
+    cache this draft layer reads.  A positive logit makes that tap dominant
+    while the remaining taps stay nonzero and trainable.
+    """
+
+    nn.init.constant_(weights, 0.0)
+    if len(pair_tap_indices) != weights.shape[0]:
+        raise ValueError(
+            "anchor entry fusion init needs one target tap per draft layer: "
+            f"got {len(pair_tap_indices)} indices for {weights.shape[0]} layers"
+        )
+    for layer, tap in enumerate(pair_tap_indices):
+        tap = int(tap)
+        if tap < 0 or tap >= weights.shape[1]:
+            raise ValueError(
+                "anchor entry paired target tap is out of range: "
+                f"layer={layer}, tap={tap}, num_target_taps={weights.shape[1]}"
+            )
+        weights.data[layer, tap] = float(target_logit)
+
+
 def sample(logits: torch.Tensor, temperature: float = 0.0) -> torch.Tensor:
     if temperature < 1e-5:
         return torch.argmax(logits, dim=-1)
@@ -696,11 +725,39 @@ def resolve_tkv_config(config: Qwen3Config) -> Optional[dict]:
     knorm_init = _require_bool_config(
         method_config.get("tkv_knorm_init", False), "dflash_config.tkv_knorm_init"
     )
+    anchor_kv_entry = _require_bool_config(
+        method_config.get("anchor_kv_entry", False),
+        "dflash_config.anchor_kv_entry",
+    )
     if not method_config.get("tkv", False):
         if knorm_init:
             raise ValueError("dflash_config.tkv_knorm_init requires tkv=true")
+        if anchor_kv_entry:
+            raise ValueError("dflash_config.anchor_kv_entry requires tkv=true")
         return None
     _require_bool_config(method_config["tkv"], "dflash_config.tkv")
+
+    entry_init = method_config.get("anchor_kv_entry_init", "target")
+    entry_logit = method_config.get("anchor_kv_entry_fusion_logit", 2.0)
+    if anchor_kv_entry:
+        if not isinstance(entry_init, str) or entry_init not in ANCHOR_KV_ENTRY_INITS:
+            raise ValueError(
+                "dflash_config.anchor_kv_entry_init must be one of "
+                f"{ANCHOR_KV_ENTRY_INITS}, got {entry_init!r}"
+            )
+        if (
+            isinstance(entry_logit, bool)
+            or not isinstance(entry_logit, (int, float))
+            or not math.isfinite(float(entry_logit))
+            or float(entry_logit) <= 0
+        ):
+            raise ValueError(
+                "dflash_config.anchor_kv_entry_fusion_logit must be a positive "
+                f"finite number, got {entry_logit!r}"
+            )
+    else:
+        entry_init = "target"
+        entry_logit = 2.0
 
     if resolve_dflash_attention_mode(config) == "mla":
         raise ValueError(
@@ -803,6 +860,9 @@ def resolve_tkv_config(config: Qwen3Config) -> Optional[dict]:
         "rotary_dim": rotary_dim,
         "rope_theta": float(rope_theta),
         "knorm_init": knorm_init,
+        "anchor_kv_entry": anchor_kv_entry,
+        "anchor_kv_entry_init": entry_init,
+        "anchor_kv_entry_fusion_logit": float(entry_logit),
     }
 
 
@@ -914,6 +974,220 @@ class DFlashMTPFusion(nn.Module):
         out = noise_embedding.clone()
         out[:, :: self.block_size] = anchor_embedding + update
         return out
+
+
+class DFlashAnchorKVEntry(nn.Module):
+    """Draft-side target-hidden K/V entry at each anchor's predecessor.
+
+    tkv's context K/V are the target's cached K/V.  This module restores one
+    extra, draft-projected target-hidden K/V key per block, at absolute
+    position ``anchor - 1``: the per-layer target feature is fused over the
+    captured taps, normalized, projected to K/V, and then rotated with the
+    draft's partial RoPE exactly like a draft key.  The entry is appended to
+    the attention KV, not to any drafter cache, and is masked to its own block.
+
+    Unlike the base flare path, the post-fusion hidden norms are unshared: each
+    draft layer's norm is initialized from the corresponding target layer's
+    ``input_layernorm`` and its K/V projections and K norm from that target
+    layer's own tensors.  Everything stays trainable; the target weights are
+    only the initialization.
+    """
+
+    def __init__(
+        self,
+        *,
+        target_hidden_size: int,
+        num_target_taps: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        block_size: int,
+        eps: float,
+        pair_tap_indices,
+        fusion_logit: float,
+        make_rms_norm,
+        attention_bias: bool = False,
+    ):
+        super().__init__()
+        self.target_hidden_size = int(target_hidden_size)
+        self.num_target_taps = int(num_target_taps)
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.block_size = int(block_size)
+        self.eps = float(eps)
+        self.pair_tap_indices = tuple(int(tap) for tap in pair_tap_indices)
+
+        self.layer_fusion_weights = nn.Parameter(
+            torch.zeros(self.num_layers, self.num_target_taps)
+        )
+        initialize_anchor_kv_entry_fusion_weights(
+            self.layer_fusion_weights,
+            self.pair_tap_indices,
+            target_logit=fusion_logit,
+        )
+        width = self.num_kv_heads * self.head_dim
+        self.hidden_norms = nn.ModuleList(
+            [
+                make_rms_norm(self.target_hidden_size, eps)
+                for _ in range(self.num_layers)
+            ]
+        )
+        self.k_proj_target = nn.ModuleList(
+            [
+                nn.Linear(
+                    self.target_hidden_size,
+                    width,
+                    bias=attention_bias,
+                )
+                for _ in range(self.num_layers)
+            ]
+        )
+        self.v_proj_target = nn.ModuleList(
+            [
+                nn.Linear(
+                    self.target_hidden_size,
+                    width,
+                    bias=attention_bias,
+                )
+                for _ in range(self.num_layers)
+            ]
+        )
+        self.k_norm = nn.ModuleList(
+            [
+                make_rms_norm(self.head_dim, eps)
+                for _ in range(self.num_layers)
+            ]
+        )
+
+    def entry_positions(
+        self,
+        position_ids: torch.LongTensor,
+        query_len: int,
+    ) -> torch.LongTensor:
+        """Absolute positions ``anchor - 1`` for the blocks in ``position_ids``."""
+
+        if query_len % self.block_size:
+            raise ValueError(
+                "anchor KV entry needs whole blocks: noise_embedding has "
+                f"{query_len} slots, block_size={self.block_size}"
+            )
+        if position_ids is None or position_ids.shape[1] < query_len:
+            raise ValueError(
+                "anchor KV entry needs the anchor positions: position_ids has "
+                f"{0 if position_ids is None else position_ids.shape[1]} "
+                f"positions for {query_len} query slots"
+            )
+        anchors = position_ids[:, -query_len:][:, :: self.block_size]
+        return (anchors - 1).clamp(min=0)
+
+    def forward(
+        self,
+        target_hidden: torch.Tensor,
+        entry_positions: torch.LongTensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Return per-layer draft K/V entries shaped ``[B, n_kv, N, head_dim]``."""
+
+        if target_hidden is None:
+            raise ValueError(
+                "anchor KV entry needs the target hidden taps to build its "
+                "K/V entries"
+            )
+        batch, seq_len, width = target_hidden.shape
+        expected = self.num_target_taps * self.target_hidden_size
+        if width != expected:
+            raise ValueError(
+                "anchor KV entry target hidden has width "
+                f"{width}, expected {expected}"
+            )
+        taps = target_hidden.view(
+            batch,
+            seq_len,
+            self.num_target_taps,
+            self.target_hidden_size,
+        )
+        positions = entry_positions.clamp(min=0, max=seq_len - 1)
+        index = positions[:, :, None, None].expand(
+            -1,
+            -1,
+            self.num_target_taps,
+            self.target_hidden_size,
+        )
+        gathered = taps.gather(1, index)
+        num_blocks = positions.shape[1]
+
+        keys: list[torch.Tensor] = []
+        values: list[torch.Tensor] = []
+        for layer_idx in range(self.num_layers):
+            weights = torch.softmax(
+                self.layer_fusion_weights[layer_idx], dim=0
+            ).view(1, 1, self.num_target_taps, 1)
+            fused = (gathered * weights).sum(dim=2)
+            fused = self.hidden_norms[layer_idx](fused)
+            key = self.k_proj_target[layer_idx](fused).view(
+                batch,
+                num_blocks,
+                self.num_kv_heads,
+                self.head_dim,
+            )
+            value = self.v_proj_target[layer_idx](fused).view(
+                batch,
+                num_blocks,
+                self.num_kv_heads,
+                self.head_dim,
+            )
+            key = self.k_norm[layer_idx](key).transpose(1, 2)
+            key = rotate_partial(
+                key,
+                cos.unsqueeze(1),
+                sin.unsqueeze(1),
+            )
+            keys.append(key)
+            values.append(value.transpose(1, 2))
+        return keys, values
+
+    def init_from_target(self, target_kv) -> None:
+        """Copy the matching target layer's projections and norms (trainable)."""
+
+        if (
+            getattr(target_kv, "k_proj_w", None) is None
+            or getattr(target_kv, "v_proj_w", None) is None
+        ):
+            raise ValueError(
+                "anchor KV entry target initialization needs floating-point "
+                "target k_proj/v_proj weights; quantized targets are not "
+                "supported yet"
+            )
+        if int(getattr(target_kv, "num_layers", -1)) != self.num_layers:
+            raise ValueError(
+                "anchor KV entry target initialization needs one target layer "
+                f"per draft layer, got {getattr(target_kv, 'num_layers', None)} "
+                f"for {self.num_layers} draft layers"
+            )
+        target_eps = getattr(target_kv, "eps", None)
+        if target_eps is not None and not math.isclose(
+            self.eps, float(target_eps), rel_tol=0.0, abs_tol=1e-12
+        ):
+            raise ValueError(
+                "anchor KV entry target initialization needs the draft and "
+                "target rms_norm_eps to match: "
+                f"draft={self.eps:g}, target={float(target_eps):g}"
+            )
+        for layer_idx in range(self.num_layers):
+            self.hidden_norms[layer_idx].weight.data.copy_(
+                target_kv.norm_w[layer_idx].float() + 1.0
+            )
+            self.k_norm[layer_idx].weight.data.copy_(
+                target_kv.k_norm_w[layer_idx].float() + 1.0
+            )
+            self.k_proj_target[layer_idx].weight.data.copy_(
+                target_kv.k_proj_w[layer_idx]
+            )
+            self.v_proj_target[layer_idx].weight.data.copy_(
+                target_kv.v_proj_w[layer_idx]
+            )
 
 
 def _rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
@@ -1988,6 +2262,47 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             if mtp_fusion
             else None
         )
+        entry_enabled = bool(
+            self.tkv and self.tkv_config["anchor_kv_entry"]
+        )
+        self.anchor_kv_entry_init = (
+            self.tkv_config["anchor_kv_entry_init"] if self.tkv else "target"
+        )
+        self.anchor_kv_entry_fusion_logit = (
+            self.tkv_config["anchor_kv_entry_fusion_logit"] if self.tkv else 2.0
+        )
+        if entry_enabled:
+            head_dim = getattr(config, "head_dim", None)
+            if head_dim is None:
+                head_dim = config.hidden_size // config.num_attention_heads
+            pair_tap_indices = []
+            for layer in self.kv_layer_ids:
+                try:
+                    pair_tap_indices.append(
+                        self.target_layer_ids.index(int(layer) - 1)
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        "anchor_kv_entry needs the target tap feeding each "
+                        f"target KV layer; layer {layer} has no tap "
+                        f"{int(layer) - 1} in target_layer_ids="
+                        f"{self.target_layer_ids!r}"
+                    ) from exc
+            self.anchor_kv_entry = DFlashAnchorKVEntry(
+                target_hidden_size=self.target_hidden_size,
+                num_target_taps=len(self.target_layer_ids),
+                num_layers=config.num_hidden_layers,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=int(head_dim),
+                block_size=self.block_size,
+                eps=config.rms_norm_eps,
+                pair_tap_indices=pair_tap_indices,
+                fusion_logit=self.anchor_kv_entry_fusion_logit,
+                make_rms_norm=kernels.make_rms_norm,
+                attention_bias=config.attention_bias,
+            )
+        else:
+            self.anchor_kv_entry = None
         self.layer_sliding_windows = tuple(
             get_layer_sliding_window(config, layer_idx)
             for layer_idx in range(config.num_hidden_layers)
@@ -2307,6 +2622,19 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             batch, seq_len, num_taps * self.target_hidden_size
         )
 
+    def initialize_anchor_kv_entry_from_target(self, target_kv) -> None:
+        """Copy target K/V projections and norms into the entry path.
+
+        The copied tensors live in the entry's own trainable modules; the
+        frozen target projections are only the initialization source.
+        """
+
+        if self.anchor_kv_entry is None:
+            raise ValueError(
+                "dflash_config.anchor_kv_entry is off; nothing to initialize"
+            )
+        self.anchor_kv_entry.init_from_target(target_kv)
+
     def forward(
         self,
         position_ids: torch.LongTensor,
@@ -2322,6 +2650,13 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         if self.tkv and context_kv is None:
             raise ValueError(
                 "tkv drafts need context_kv: the frozen target K/V for every layer"
+            )
+        if self.anchor_kv_entry is not None and (
+            past_key_values is not None or use_cache
+        ):
+            raise NotImplementedError(
+                "dflash_config.anchor_kv_entry is non-cached: no drafter KV "
+                "cache support yet; run without use_cache/past_key_values"
             )
         hidden_states = noise_embedding
         if self.mtp_fusion is not None:
@@ -2378,6 +2713,21 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             per_layer_targets = None
 
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        entry_keys = entry_values = None
+        if self.anchor_kv_entry is not None:
+            query_len = hidden_states.shape[1]
+            entry_positions = self.anchor_kv_entry.entry_positions(
+                position_ids, query_len
+            )
+            entry_cos, entry_sin = self.rotary_emb(
+                hidden_states, entry_positions
+            )
+            entry_keys, entry_values = self.anchor_kv_entry(
+                target_hidden,
+                entry_positions,
+                entry_cos,
+                entry_sin,
+            )
         for layer_idx, layer in enumerate(self.layers):
             if isinstance(attention_mask, dict):
                 layer_type = self.layer_types[layer_idx]
@@ -2392,12 +2742,19 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 layer_target = target_hidden
             layer_kwargs = kwargs
             if self.tkv:
+                context_k = context_kv[0][layer_idx]
+                context_v = context_kv[1][layer_idx]
+                if entry_keys is not None:
+                    # Layout: [target context || per-block entries || draft blocks].
+                    context_k = torch.cat(
+                        [context_k, entry_keys[layer_idx]], dim=2
+                    )
+                    context_v = torch.cat(
+                        [context_v, entry_values[layer_idx]], dim=2
+                    )
                 layer_kwargs = {
                     **kwargs,
-                    "context_kv": (
-                        context_kv[0][layer_idx],
-                        context_kv[1][layer_idx],
-                    ),
+                    "context_kv": (context_k, context_v),
                 }
             hidden_states = layer(
                 hidden_states=hidden_states,

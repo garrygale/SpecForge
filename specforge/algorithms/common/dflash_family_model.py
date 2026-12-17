@@ -177,6 +177,7 @@ def create_dflash_sdpa_mask(
     sliding_draft_causal: bool = False,
     num_sinks: int = 0,
     hca: Optional[dict] = None,
+    anchor_kv_entry: bool = False,
 ):
     """Construct a full, sliding, or HCA dense boolean DFlash mask.
 
@@ -203,6 +204,12 @@ def create_dflash_sdpa_mask(
     (drop-oldest once the entry budget is exceeded). The raw band keeps the
     constant-width sliding rule above, so the seam carries at most ``win-1``
     doubly-counted tokens — the R2 rule shared with serving.
+
+    ``anchor_kv_entry`` inserts one per-block draft-side entry after the
+    context, giving the KV axis ``[hca entries || context || anchor entries ||
+    draft || sinks]``. Entry ``i`` sits at the block's ``anchor - 1`` position
+    and is visible only to that block's queries (following the context
+    sliding-window rule) while the target's context at ``anchor - 1`` stays.
     """
 
     if sliding_window is not None and sliding_window <= 0:
@@ -217,8 +224,9 @@ def create_dflash_sdpa_mask(
         num_entries = (S - win) // hop + 1 if S >= win else 0
 
     B, N = anchor_positions.shape
+    anchor_entries = N if anchor_kv_entry else 0
     Q_LEN = N * block_size
-    KV_LEN = num_entries + S + N * block_size + num_sinks
+    KV_LEN = num_entries + S + anchor_entries + N * block_size + num_sinks
 
     q_indices = torch.arange(Q_LEN, device=device).view(1, 1, -1, 1)  # (1, 1, Q_LEN, 1)
     kv_indices = torch.arange(KV_LEN, device=device).view(
@@ -259,11 +267,30 @@ def create_dflash_sdpa_mask(
         context_lower_bound = anchor_expanded + q_block_offsets - (sliding_window - 1)
         mask_context = mask_context & (base_indices >= context_lower_bound)
 
-    is_draft = in_base & (base_indices >= S)
-    kv_block_ids = (base_indices - S) // block_size
+    mask_anchor_entry = None
+    if anchor_entries:
+        entry_ids = base_indices - S
+        entry_columns = in_base & (entry_ids >= 0) & (entry_ids < anchor_entries)
+        mask_anchor_entry = (
+            entry_columns
+            & (q_block_ids == entry_ids)
+            & (anchor_expanded > 0)
+        )
+        if sliding_window is not None:
+            entry_lower_bound = (
+                anchor_expanded
+                + q_block_offsets
+                - (sliding_window - 1)
+            )
+            mask_anchor_entry = mask_anchor_entry & (
+                (anchor_expanded - 1) >= entry_lower_bound
+            )
+
+    is_draft = in_base & (base_indices >= S + anchor_entries)
+    kv_block_ids = (base_indices - S - anchor_entries) // block_size
     mask_draft = is_draft & (q_block_ids == kv_block_ids)
     if sliding_window is not None:
-        kv_block_offsets = (base_indices - S) % block_size
+        kv_block_offsets = (base_indices - S - anchor_entries) % block_size
         # Both served bands share the sliding lower bound; they differ only in
         # their forward half. Domino serves sliding layers non-causally: the
         # symmetric band `[q-(W-1), q+W]` (Ascend FIA sparse_mode=4 with
@@ -282,11 +309,15 @@ def create_dflash_sdpa_mask(
     valid_block = block_keep_mask.view(B, 1, N, 1).repeat_interleave(block_size, dim=2)
 
     row_mask = mask_context | mask_draft
+    if mask_anchor_entry is not None:
+        row_mask = row_mask | mask_anchor_entry
     if mask_entry is not None:
         mask_entry = F.pad(mask_entry, (0, KV_LEN - mask_entry.shape[-1]))
         row_mask = row_mask | mask_entry
     if num_sinks:
-        row_mask = row_mask | (kv_indices >= num_entries + S + N * block_size)
+        row_mask = row_mask | (
+            kv_indices >= num_entries + S + anchor_entries + N * block_size
+        )
     final_mask = row_mask & valid_block
     return final_mask
 
@@ -302,6 +333,7 @@ def create_dflash_block_mask(
     sliding_draft_causal: bool = False,
     num_sinks: int = 0,
     hca: Optional[dict] = None,
+    anchor_kv_entry: bool = False,
 ):
     """Construct a full or sliding Flex Attention mask for DFlash training.
 
@@ -310,6 +342,9 @@ def create_dflash_block_mask(
     always-visible trailing columns. ``hca`` is rejected: compressed layers
     train through the dense sdpa/eager mask only (see
     ``validate_dflash_attention_backend``).
+
+    ``anchor_kv_entry`` mirrors the dense builder's per-block entry segment
+    between the context and the draft keys.
     """
 
     if hca is not None:
@@ -320,7 +355,8 @@ def create_dflash_block_mask(
     if sliding_window is not None and sliding_window <= 0:
         raise ValueError("sliding_window must be > 0")
     B, N = anchor_positions.shape
-    base_kv_len = S + N * block_size
+    anchor_entries = N if anchor_kv_entry else 0
+    base_kv_len = S + anchor_entries + N * block_size
 
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
@@ -337,11 +373,29 @@ def create_dflash_block_mask(
             context_lower_bound = anchor_pos + q_block_offset - (sliding_window - 1)
             mask_context = mask_context & (kv_idx >= context_lower_bound)
 
-        is_draft = kv_idx >= S
-        kv_block_id = (kv_idx - S) // block_size
+        mask_anchor_entry = False
+        if anchor_kv_entry:
+            is_anchor_entry = (kv_idx >= S) & (kv_idx < S + anchor_entries)
+            entry_block_id = kv_idx - S
+            mask_anchor_entry = (
+                is_anchor_entry
+                & (q_block_id == entry_block_id)
+                & (anchor_pos > 0)
+            )
+            if sliding_window is not None:
+                entry_lower_bound = (
+                    anchor_pos + q_block_offset - (sliding_window - 1)
+                )
+                mask_anchor_entry = mask_anchor_entry & (
+                    (anchor_pos - 1) >= entry_lower_bound
+                )
+
+        draft_start = S + anchor_entries
+        is_draft = kv_idx >= draft_start
+        kv_block_id = (kv_idx - draft_start) // block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
         if sliding_window is not None:
-            kv_block_offset = (kv_idx - S) % block_size
+            kv_block_offset = (kv_idx - draft_start) % block_size
             draft_forward_reach = (
                 q_block_offset
                 if sliding_draft_causal
@@ -355,10 +409,12 @@ def create_dflash_block_mask(
         is_sink = num_sinks > 0 and kv_idx >= base_kv_len
         is_valid_block = block_keep_mask[b, safe_q_block_id]
         in_bounds = q_block_id < N
-        return (mask_context | mask_draft | is_sink) & is_valid_block & in_bounds
+        return (
+            mask_context | mask_draft | mask_anchor_entry | is_sink
+        ) & is_valid_block & in_bounds
 
     Q_LEN = N * block_size
-    KV_LEN = S + N * block_size + num_sinks
+    KV_LEN = S + anchor_entries + N * block_size + num_sinks
 
     kwargs = {}
     if flex_block_size is not None:
@@ -907,6 +963,9 @@ class OnlineDFlashModel(nn.Module):
             "block_size": self.block_size,
             "device": device,
             "num_sinks": getattr(self.draft_model, "num_sinks", 0),
+            "anchor_kv_entry": bool(
+                getattr(self.draft_model, "anchor_kv_entry", None) is not None
+            ),
         }
         if (
             self.attention_backend == "flex_attention"

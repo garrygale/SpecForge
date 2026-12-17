@@ -73,15 +73,19 @@ def build_target(seed: int = 0):
         num_position_embeddings=8,
     )
     # FLA's kernels are CUDA-only triton; bind the portable torch ones instead.
-    saved = {name: getattr(modeling, name) for name in _FAST_PATH}
+    missing = object()
+    saved = {name: getattr(modeling, name, missing) for name in _FAST_PATH}
     for name in _FAST_PATH:
-        setattr(modeling, name, None)
+        if saved[name] is not missing:
+            setattr(modeling, name, None)
     try:
         torch.manual_seed(seed)
         config = configs.Qwen3_5MoeConfig(text_config=text, vision_config=vision)
         model = modeling.Qwen3_5MoeForConditionalGeneration(config).eval()
     finally:
         for name, value in saved.items():
+            if value is missing:
+                continue
             setattr(modeling, name, value)
     return model.requires_grad_(False)
 

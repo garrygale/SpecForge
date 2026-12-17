@@ -449,6 +449,21 @@ def warm_start_draft_model(
         allowed_missing |= {
             key for key in result.missing_keys if key.startswith("mtp_fusion.")
         }
+    entry_module = getattr(model, "anchor_kv_entry", None)
+    if entry_module is not None:
+        # A pre-entry checkpoint may omit the whole entry path; the model
+        # provider target-initializes it after this load.  A partial entry
+        # checkpoint is rejected rather than silently mixing two sources.
+        entry_keys = {
+            f"anchor_kv_entry.{key}" for key in entry_module.state_dict().keys()
+        }
+        missing_entry = entry_keys & set(result.missing_keys)
+        if missing_entry and missing_entry != entry_keys:
+            raise ValueError(
+                f"warm-start checkpoint {source!r} is missing part of the "
+                f"anchor_kv_entry weights: {sorted(missing_entry)}"
+            )
+        allowed_missing |= missing_entry
     required_missing = sorted(set(result.missing_keys) - allowed_missing)
     if required_missing:
         raise ValueError(

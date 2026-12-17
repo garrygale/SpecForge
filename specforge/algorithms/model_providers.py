@@ -67,12 +67,12 @@ def _warm_start(
     draft_config: Any,
     *,
     allow_missing_embedding: bool = False,
-) -> None:
+) -> Any:
     if not cfg.model.draft_checkpoint_path:
-        return
+        return None
     from specforge.training.model_loading import warm_start_draft_model
 
-    warm_start_draft_model(
+    return warm_start_draft_model(
         draft_model,
         cfg.model.draft_checkpoint_path,
         draft_config=draft_config,
@@ -205,8 +205,70 @@ def _finish_registered_draft(
             cache_dir=cfg.model.cache_dir,
             trust_remote_code=cfg.model.trust_remote_code,
         )
-    _warm_start(cfg, draft_model, draft_config)
+    report = _warm_start(cfg, draft_model, draft_config)
+    _initialize_anchor_kv_entry_from_target(
+        cfg, draft_model, warm_start_report=report
+    )
     return draft_model.to(device=_device(), dtype=_torch_dtype(cfg))
+
+
+def _initialize_anchor_kv_entry_from_target(
+    cfg: Config,
+    draft_model: Any,
+    *,
+    warm_start_report: Any = None,
+) -> None:
+    """Initialize entry K/V projections from the paired target layers.
+
+    Entry weights restored from a checkpoint or a resume state must win: this
+    is a fresh-start initializer, not a load-time override.
+    """
+
+    entry = getattr(draft_model, "anchor_kv_entry", None)
+    if entry is None:
+        return
+    if getattr(draft_model, "anchor_kv_entry_init", "target") != "target":
+        return
+    if getattr(getattr(cfg, "training", None), "resume_from", None):
+        return
+    if warm_start_report is not None:
+        entry_keys = {
+            f"anchor_kv_entry.{key}" for key in entry.state_dict().keys()
+        }
+        missing_entry = entry_keys & set(warm_start_report.missing_keys)
+        if not missing_entry:
+            return
+        if missing_entry != entry_keys:
+            raise ValueError(
+                "warm-start checkpoint has only part of the anchor_kv_entry "
+                f"weights; missing={sorted(missing_entry)}"
+            )
+    from specforge.modeling.target.target_kv import (
+        check_tkv_target,
+        load_target_kv,
+    )
+    from specforge.modeling.target.target_utils import load_target_config
+
+    target_config = load_target_config(
+        cfg.model.target_model_path,
+        cache_dir=cfg.model.cache_dir,
+        trust_remote_code=cfg.model.trust_remote_code,
+    )
+    rotary_dim, rope_theta = check_tkv_target(
+        draft_model,
+        target_config,
+        input_modality=cfg.model.input_modality,
+    )
+    target_kv = load_target_kv(
+        cfg.model.target_model_path,
+        target_config,
+        draft_model.kv_layer_ids,
+        embed_key=cfg.model.embedding_key,
+        cache_dir=cfg.model.cache_dir,
+        rotary_dim=rotary_dim,
+        rope_theta=rope_theta,
+    )
+    draft_model.initialize_anchor_kv_entry_from_target(target_kv)
 
 
 def build_registered_draft(cfg: Config, draft_config: PretrainedConfig):
@@ -479,6 +541,13 @@ def describe_draft_features(draft_model: Any) -> str:
         features.append(
             f"mtp_fusion(init={dflash_config.get('mtp_fusion_init', 'target')})"
         )
+    if dflash_config.get("anchor_kv_entry"):
+        features.append(
+            "anchor_kv_entry(init={i}, logit={l})".format(
+                i=dflash_config.get("anchor_kv_entry_init", "target"),
+                l=dflash_config.get("anchor_kv_entry_fusion_logit", 2.0),
+            )
+        )
     if int(dflash_config.get("attn_sink", 0) or 0):
         features.append(f"attn_sink={dflash_config.get('attn_sink')}")
     if dflash_config.get("heterogeneous_kv"):
@@ -559,6 +628,8 @@ def tkv_resume_contract(draft_model: Any, strategy: str) -> Dict[str, Any]:
     }
     if draft_model.tkv_config["knorm_init"]:
         contract[f"{strategy}_tkv_knorm_init"] = True
+    if draft_model.tkv_config.get("anchor_kv_entry"):
+        contract[f"{strategy}_tkv_anchor_kv_entry"] = True
     return contract
 
 

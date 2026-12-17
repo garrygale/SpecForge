@@ -734,6 +734,13 @@ class Context:
     ):
         """``module`` is a ``TargetKV`` built elsewhere (a target with no body here);
         ``audit`` off leaves the other tkv source out."""
+        if getattr(draft, "anchor_kv_entry", None) is not None:
+            raise NotImplementedError(
+                "dflash_config.anchor_kv_entry is not supported by the "
+                "inference acceptance harness yet: it does not retain the "
+                "target taps the entry reads. Use mined-forward training "
+                "acceptance instead."
+            )
         self.draft, self.target = draft, target
         self.home = target.home
         self.tkv = bool(getattr(draft, "tkv", False))
